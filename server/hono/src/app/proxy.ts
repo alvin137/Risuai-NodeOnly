@@ -493,11 +493,11 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
     }
         let requestBody = undefined;
         if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
-            if (Buffer.isBuffer(c.req.raw.body) || typeof c.req.raw.body === 'string') {
+            const contentType = c.req.header('Content-Type') || '';
+            if (contentType.includes('application/json')) {
+               requestBody = await c.req.text();
+            } else {
                 requestBody = c.req.raw.body;
-            }
-            else if (c.req.raw.body !== undefined) {
-                requestBody = JSON.stringify(c.req.raw.body);
             }
         }
         // make request to original server
