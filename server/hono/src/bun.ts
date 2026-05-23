@@ -52,6 +52,9 @@ app.all('*', async (c) => {
   return c.json({ error: 'Not Found' }, 404);
 })
 
+if (process.env.DEV) {
+  console.log("[Server] Running in development mode");
+}
 
 const httpsOptions = await getHttpsOptions();
 

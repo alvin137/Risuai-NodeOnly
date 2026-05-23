@@ -25,7 +25,7 @@ const app = new Hono();
 
 
 app.use('*', csrf())
-// app.use('*', logger())
+if (process.env.DEV) app.use('*', logger()) // Only enable logger in development mode
 app.use("*", compress());
 app.use('*', async (c, next) => {
   if (c.req.path === '/api/backup/import') {

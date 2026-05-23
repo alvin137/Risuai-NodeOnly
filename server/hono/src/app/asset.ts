@@ -8,7 +8,6 @@ import { checkActiveSession, sessionAuthMiddleware } from "./session.js";
 
 export const assetApp = new Hono();
 
-// add Sessionauthmiddleware
 assetApp.get("/:hexKey", sessionAuthMiddleware, async (c) => {
   try {
     const key = Buffer.from(c.req.param("hexKey"), "hex").toString("utf-8");
@@ -42,7 +41,7 @@ assetApp.get("/:hexKey", sessionAuthMiddleware, async (c) => {
       if (c.req.header("if-none-match") === etag) {
         return c.body(null, 304, { "Cache-Control": "public, max-age=31536000, immutable"});
       }
-      const thumb = await generateThumbnail(file.buffer);
+      const thumb = await generateThumbnail(Buffer.from(file.buffer));
       c.header("Content-Type", "image/webp")
       c.header("Cache-Control", "public, max-age=31536000, immutable");
       c.header("ETag", etag);
