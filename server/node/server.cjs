@@ -25,7 +25,7 @@ const getVips = () => {
 }
 const { kvGet, kvSet, kvDel, kvList,
         kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
-        db: sqliteDb } = require('./db.cjs');
+        gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware,
@@ -76,54 +76,161 @@ let dbEtag = null;
 
 // const DB_HEX_KEY = Buffer.from('database/database.bin', 'utf-8').toString('hex');
 
-// ─── Server-side database backup ─────────────────────────────────────────────
-// const BACKUP_BUDGET_BYTES = 500 * 1024 * 1024; // 500 MB
-// const BACKUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-// let lastBackupTime = null;
+// ─── Persist failure tracking (Stage 1 visibility) ───────────────────────────
+// Debounced persist runs in setTimeout, so failures cannot be returned in the
+// triggering response. Record the latest failure here and surface it on the
+// next /api/patch response. Cleared on next successful persist.
+let lastPersistFailure = null;
 
-// function createBackupAndRotate() {
-//     const now = Date.now();
-//     if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
-//         return;
-//     }
-//     lastBackupTime = now;
+function recordPersistFailure(error, source) {
+    const message = String(error?.message || error || 'unknown error');
+    const attemptedSize = typeof error?.attemptedSize === 'number' ? error.attemptedSize : null;
+    // Preserve timestamp when the failure is identical to the last one — every
+    // debounce cycle re-records the same failure, and clients dedupe by ts.
+    // Without this guard a fresh ts every 5s would re-fire the toast.
+    if (lastPersistFailure
+        && lastPersistFailure.source === source
+        && lastPersistFailure.message === message
+        && lastPersistFailure.attemptedSize === attemptedSize) {
+        return;
+    }
+    lastPersistFailure = {
+        timestamp: Date.now(),
+        message,
+        attemptedSize,
+        source,
+    };
+}
 
-//     const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`;
-//     kvCopyValue('database/database.bin', backupKey);
+function clearPersistFailure() {
+    lastPersistFailure = null;
+}
 
-//     const backupKeys = kvList('database/dbbackup-')
-//         .sort((a, b) => {
-//             const aTs = parseInt(a.slice(18, -4));
-//             const bTs = parseInt(b.slice(18, -4));
-//             return bTs - aTs;
-//         });
+function currentPersistWarning() {
+    return lastPersistFailure;
+}
 
-//     const dbSize = kvSize('database/database.bin') || 1;
-//     const maxBackups = Math.min(20, Math.max(3, Math.floor(BACKUP_BUDGET_BYTES / dbSize)));
+// ─── Server-side database backup (DB-only snapshots) ────────────────────────
+//
+// Snapshots live as `database/dbbackup-{ts}.bin` keys inside the kv table.
+// They're created on every successful persist (with a cooldown) and rotated
+// to fit user-configured count/size limits — see SNAPSHOT_LIMIT_* below.
+const SNAPSHOT_LIMIT_COUNT_KEY = 'config/snapshot-max-count';
+const SNAPSHOT_LIMIT_BYTES_KEY = 'config/snapshot-max-bytes';
+const SNAPSHOT_LIMIT_DEFAULT_COUNT = 20;
+const SNAPSHOT_LIMIT_DEFAULT_BYTES = 500 * 1024 * 1024; // 500 MB
+// Safety bounds to keep a stray PUT from making the system unusable.
+const SNAPSHOT_LIMIT_MIN_COUNT = 1;
+const SNAPSHOT_LIMIT_MAX_COUNT = 100;
+const SNAPSHOT_LIMIT_MIN_BYTES = 10 * 1024 * 1024;        // 10 MB
+const SNAPSHOT_LIMIT_MAX_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
+const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
+    ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
+    : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
+let lastBackupTime = null;
 
-//     while (backupKeys.length > maxBackups) {
-//         kvDel(backupKeys.pop());
-//     }
-// }
+function readSnapshotConfigInt(key, fallback, min, max) {
+    try {
+        const raw = kvGet(key);
+        if (!raw) return fallback;
+        const n = parseInt(Buffer.from(raw).toString('utf-8').trim(), 10);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+    } catch { return fallback; }
+}
 
-// async function flushPendingDb() {
-//     if (saveTimers[DB_HEX_KEY]) {
-//         clearTimeout(saveTimers[DB_HEX_KEY]);
-//         delete saveTimers[DB_HEX_KEY];
-//         if (dbCache[DB_HEX_KEY]) {
-//             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-//         } else if (fullChatStore && fullChatStore.size > 0) {
-//             // No stripped cache but chat store has data — merge and persist directly
-//             const raw = kvGet('database/database.bin');
-//             if (raw) {
-//                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
-//                 const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
-//                 kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
-//             }
-//         }
-//         createBackupAndRotate();
-//     }
-// }
+function getSnapshotLimits() {
+    return {
+        maxCount: readSnapshotConfigInt(
+            SNAPSHOT_LIMIT_COUNT_KEY, SNAPSHOT_LIMIT_DEFAULT_COUNT,
+            SNAPSHOT_LIMIT_MIN_COUNT, SNAPSHOT_LIMIT_MAX_COUNT,
+        ),
+        maxBytes: readSnapshotConfigInt(
+            SNAPSHOT_LIMIT_BYTES_KEY, SNAPSHOT_LIMIT_DEFAULT_BYTES,
+            SNAPSHOT_LIMIT_MIN_BYTES, SNAPSHOT_LIMIT_MAX_BYTES,
+        ),
+    };
+}
+
+// Walk newest → oldest; keep within both limits, delete the rest. The most
+// recent snapshot is always kept (even if it alone exceeds the byte limit) so
+// we never end up with zero backups after a config change.
+function trimSnapshotsToLimits() {
+    const { maxCount, maxBytes } = getSnapshotLimits();
+    // Size each snapshot by its marginal disk cost (chunks not shared with the
+    // live blob), not its logical size — chunked snapshots share chunks, so a
+    // logical measure would over-trim ones that cost almost nothing on disk.
+    const entries = kvList(DB_BACKUP_PREFIX)
+        .map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+            return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+        })
+        .sort((a, b) => b.ts - a.ts);
+
+    let runningBytes = 0;
+    const toDelete = [];
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        const isFirst = i === 0;
+        const fitsByCount = i < maxCount;
+        const fitsByBytes = runningBytes + e.size <= maxBytes;
+        if (isFirst || (fitsByCount && fitsByBytes)) {
+            runningBytes += e.size;
+        } else {
+            toDelete.push(e.key);
+        }
+    }
+    for (const key of toDelete) kvDel(key);
+    return { kept: entries.length - toDelete.length, removed: toDelete.length };
+}
+
+// Current snapshot count + two totals:
+//   bytes        — marginal disk cost (snapshotFootprint), the SAME measure the
+//                  byte limit/trim uses, so the limit gauge matches what trimming
+//                  sees. kvListWithSizes would report a chunked snapshot's marker.
+//   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
+//                  the snapshots would cost WITHOUT dedup. Drives the "saved by
+//                  deduplication" figure; never used for trimming.
+function snapshotUsage() {
+    const keys = kvList(DB_BACKUP_PREFIX);
+    let bytes = 0, logicalBytes = 0;
+    for (const k of keys) {
+        bytes += snapshotFootprint(k);
+        logicalBytes += (kvSize(k) || 0);
+    }
+    return { count: keys.length, bytes, logicalBytes };
+}
+
+function createBackupAndRotate() {
+    const now = Date.now();
+    if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
+        return;
+    }
+    lastBackupTime = now;
+
+    const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
+    kvCopyValue('database/database.bin', backupKey);
+    trimSnapshotsToLimits();
+}
+
+async function flushPendingDb() {
+    if (saveTimers[DB_HEX_KEY]) {
+        clearTimeout(saveTimers[DB_HEX_KEY]);
+        delete saveTimers[DB_HEX_KEY];
+        if (dbCache[DB_HEX_KEY]) {
+            await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+        } else if (fullChatStore && fullChatStore.size > 0) {
+            // No stripped cache but chat store has data — merge and persist directly
+            const raw = kvGet('database/database.bin');
+            if (raw) {
+                const dbObj = normalizeJSON(await decodeRisuSave(raw));
+                const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
+                kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
+            }
+        }
+        createBackupAndRotate();
+    }
+}
 
 // function invalidateDbCache() {
 //     delete dbCache[DB_HEX_KEY];
@@ -359,12 +466,50 @@ let dbEtag = null;
 //     mkdirSync(savePath)
 // }
 
-// Server-side backup directory (outside save/ to avoid bloating updater copies)
-// const backupsDir = path.join(process.cwd(), "backups")
-// if(!existsSync(backupsDir)){
-//     mkdirSync(backupsDir)
-// }
-// const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
+// Server-side backup directory (outside save/ to avoid bloating updater copies).
+// Configurable at runtime via the kv key `config/server-backup-path`. When the
+// user changes the path the old directory is left in place (existing backups
+// stay where they were); only future backups land at the new path.
+const DEFAULT_BACKUPS_DIR = path.join(process.cwd(), "backups");
+const BACKUP_PATH_CONFIG_KEY = 'config/server-backup-path';
+const MANAGED_BACKUP_PATH_ROOTS = new Set(['server', 'dist', 'scripts', 'bin', 'node_modules', '.update-tmp']);
+// Plaintext marker the updater reads to preserve a custom in-tree backup dir
+// during in-place updates. KV lives inside the SQLite DB so the updater (which
+// runs without npm deps) can't read it; this marker bridges that gap.
+const BACKUP_PATH_MARKER = path.join(savePath, '__backup_path');
+
+function readBackupsDirConfig() {
+    try {
+        const raw = kvGet(BACKUP_PATH_CONFIG_KEY);
+        if (!raw) return DEFAULT_BACKUPS_DIR;
+        const text = Buffer.from(raw).toString('utf-8').trim();
+        return text || DEFAULT_BACKUPS_DIR;
+    } catch { return DEFAULT_BACKUPS_DIR; }
+}
+
+function writeBackupPathMarker(absPath) {
+    try {
+        require('fs').writeFileSync(BACKUP_PATH_MARKER, absPath, 'utf-8');
+    } catch {
+        // Best-effort; marker absence only means the updater falls back to the
+        // hard-coded `backups` keep — same as before this feature existed.
+    }
+}
+
+function isManagedBackupPath(absPath) {
+    const rel = path.relative(process.cwd(), absPath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    if (!rel) return true;
+    return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0]);
+}
+
+let backupsDir = readBackupsDirConfig();
+if(!existsSync(backupsDir)){
+    try { mkdirSync(backupsDir, { recursive: true }); }
+    catch { backupsDir = DEFAULT_BACKUPS_DIR; mkdirSync(backupsDir, { recursive: true }); }
+}
+writeBackupPathMarker(backupsDir);
+const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 
 // const passwordPath = path.join(process.cwd(), 'save', '__password')
 // if(existsSync(passwordPath)){
@@ -1710,22 +1855,36 @@ async function hashJSON(json){
 
 //     sqliteDb.exec('PRAGMA synchronous = OFF');
 
-//     sqliteDb.exec('BEGIN');
-//     kvDelPrefix('assets/');
-//     kvDelPrefix('inlay/');
-//     kvDelPrefix('inlay_thumb/');
-//     kvDelPrefix('inlay_meta/');
-//     kvDelPrefix('inlay_info/');
-//     kvDelPrefix('coldstorage/');
-//     clearEntities();
+    sqliteDb.exec('BEGIN');
+    kvDelPrefix('assets/');
+    kvDelPrefix('inlay/');
+    kvDelPrefix('inlay_thumb/');
+    kvDelPrefix('inlay_meta/');
+    kvDelPrefix('inlay_info/');
+    kvDelPrefix('coldstorage/');
+    // Composer drafts are session/device-local and not carried in the backup;
+    // wipe stale ones so an old snapshot's chats don't resurrect later drafts.
+    kvDelPrefix('drafts/');
+    // Same reasoning as clearExistingData (save-folder import path): wipe stale
+    // remote payloads from the prior user before this backup's contents land.
+    // .bin backups never carry REMOTE blocks today, so the migration won't
+    // resolveRemote on them — but keeping the two import paths consistent
+    // avoids a contamination regression if that ever changes (upstream sync,
+    // plugin-generated buffers, etc.).
+    kvDelPrefix('remotes/');
+    // Allow remote-block migration to re-evaluate against the new database.bin.
+    // (.bin backups themselves never carry REMOTE blocks — legacy msgpack
+    // format only — but a fresh import is a clear "data changed" signal.)
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    clearEntities();
 
-//     try {
-//         for await (const chunk of dataSource) {
-//             bytesReceived += chunk.length;
-//             if (maxBytes > 0 && bytesReceived > maxBytes) {
-//                 throw new Error(`Backup exceeds max allowed size (${maxBytes} bytes)`);
-//             }
-//             if (onProgress) onProgress(bytesReceived, totalBytes);
+    try {
+        for await (const chunk of dataSource) {
+            bytesReceived += chunk.length;
+            if (maxBytes > 0 && bytesReceived > maxBytes) {
+                throw new Error(`Backup exceeds max allowed size (${maxBytes} bytes)`);
+            }
+            if (onProgress) onProgress(bytesReceived, totalBytes);
 
 //             remainingBuffer = remainingBuffer.length === 0
 //                 ? Buffer.from(chunk)
@@ -2018,52 +2177,56 @@ async function hashJSON(json){
 //         header['x-forwarded-for'] = req.ip
 //     }
 
-//     if(req.headers['authorization']?.startsWith('X-SERVER-REGISTER')){
-//         if(!existsSync(authCodePath)){
-//             delete header['authorization']
-//         }
-//         else{
-//             const authCode = await fs.readFile(authCodePath, {
-//                 encoding: 'utf-8'
-//             })
-//             header['authorization'] = `Bearer ${authCode}`
-//         }
-//     }
-//         let requestBody = undefined;
-//         if (req.method !== 'GET' && req.method !== 'HEAD') {
-//             if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
-//                 requestBody = req.body;
-//             }
-//             else if (req.body !== undefined) {
-//                 requestBody = JSON.stringify(req.body);
-//             }
-//         }
-//         // make request to original server
-//         originalResponse = await fetch(urlParam, {
-//             method: req.method,
-//             headers: header,
-//             body: requestBody,
-//             signal: timeout.signal
-//         });
-//         // get response body as stream
-//         const originalBody = originalResponse.body;
-//         // get response headers
-//         const head = new Headers(originalResponse.headers);
-//         head.delete('content-security-policy');
-//         head.delete('content-security-policy-report-only');
-//         head.delete('clear-site-data');
-//         head.delete('Cache-Control');
-//         head.delete('Content-Encoding');
-//         const headObj = {};
-//         for (let [k, v] of head) {
-//             headObj[k] = v;
-//         }
-//         // send response headers to client
-//         res.header(headObj);
-//         // send response status to client
-//         res.status(originalResponse.status);
-//         // send response body to client
-//         await pipeline(originalResponse.body, res);
+    if(req.headers['authorization']?.startsWith('X-SERVER-REGISTER')){
+        if(!existsSync(authCodePath)){
+            delete header['authorization']
+        }
+        else{
+            const authCode = await fs.readFile(authCodePath, {
+                encoding: 'utf-8'
+            })
+            header['authorization'] = `Bearer ${authCode}`
+        }
+    }
+        let requestBody = undefined;
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
+                requestBody = req.body;
+            }
+            else if (req.body !== undefined) {
+                requestBody = JSON.stringify(req.body);
+            }
+        }
+        // make request to original server
+        originalResponse = await fetch(urlParam, {
+            method: req.method,
+            headers: header,
+            body: requestBody,
+            signal: timeout.signal
+        });
+        // get response body as stream
+        const originalBody = originalResponse.body;
+        // get response headers
+        const head = new Headers(originalResponse.headers);
+        head.delete('content-security-policy');
+        head.delete('content-security-policy-report-only');
+        head.delete('clear-site-data');
+        head.delete('Cache-Control');
+        head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
+        const headObj = {};
+        for (let [k, v] of head) {
+            headObj[k] = v;
+        }
+        // send response headers to client
+        res.header(headObj);
+        // send response status to client
+        res.status(originalResponse.status);
+        // send response body to client
+        await pipeline(originalResponse.body, res);
 
 
 //     }
@@ -2095,71 +2258,75 @@ async function hashJSON(json){
     
 //     const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
 
-//     if (!urlParam) {
-//         res.status(400).send({
-//             error:'URL has no param'
-//         });
-//         return;
-//     }
-//     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
-//     const timeout = createTimeoutController(timeoutMs);
-//     let originalResponse;
-//     try {
-//     const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
-//     if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
-//         header['x-risu-tk'] = req.headers['x-risu-tk'];
-//     }
-//     if (req.headers['risu-location'] && !header['risu-location']) {
-//         header['risu-location'] = req.headers['risu-location'];
-//     }
-//     if(!header['x-forwarded-for']){
-//         header['x-forwarded-for'] = req.ip
-//     }
-//         // make request to original server
-//         originalResponse = await fetch(urlParam, {
-//             method: 'GET',
-//             headers: header,
-//             signal: timeout.signal
-//         });
-//         // get response body as stream
-//         const originalBody = originalResponse.body;
-//         // get response headers
-//         const head = new Headers(originalResponse.headers);
-//         head.delete('content-security-policy');
-//         head.delete('content-security-policy-report-only');
-//         head.delete('clear-site-data');
-//         head.delete('Cache-Control');
-//         head.delete('Content-Encoding');
-//         const headObj = {};
-//         for (let [k, v] of head) {
-//             headObj[k] = v;
-//         }
-//         // send response headers to client
-//         res.header(headObj);
-//         // send response status to client
-//         res.status(originalResponse.status);
-//         // send response body to client
-//         await pipeline(originalResponse.body, res);
-//     }
-//     catch (err) {
-//         if (err?.name === 'AbortError') {
-//             if (!res.headersSent) {
-//                 res.status(504).send({
-//                     error: timeoutMs
-//                         ? `Proxy request timed out after ${timeoutMs}ms`
-//                         : 'Proxy request aborted'
-//                 });
-//             } else {
-//                 res.end();
-//             }
-//             return;
-//         }
-//         next(err);
-//         return;
-//     } finally {
-//         timeout.cleanup();
-//     }
-// }
+    if (!urlParam) {
+        res.status(400).send({
+            error:'URL has no param'
+        });
+        return;
+    }
+    const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
+    const timeout = createTimeoutController(timeoutMs);
+    let originalResponse;
+    try {
+    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
+    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
+        header['x-risu-tk'] = req.headers['x-risu-tk'];
+    }
+    if (req.headers['risu-location'] && !header['risu-location']) {
+        header['risu-location'] = req.headers['risu-location'];
+    }
+    if(!header['x-forwarded-for']){
+        header['x-forwarded-for'] = req.ip
+    }
+        // make request to original server
+        originalResponse = await fetch(urlParam, {
+            method: 'GET',
+            headers: header,
+            signal: timeout.signal
+        });
+        // get response body as stream
+        const originalBody = originalResponse.body;
+        // get response headers
+        const head = new Headers(originalResponse.headers);
+        head.delete('content-security-policy');
+        head.delete('content-security-policy-report-only');
+        head.delete('clear-site-data');
+        head.delete('Cache-Control');
+        head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
+        const headObj = {};
+        for (let [k, v] of head) {
+            headObj[k] = v;
+        }
+        // send response headers to client
+        res.header(headObj);
+        // send response status to client
+        res.status(originalResponse.status);
+        // send response body to client
+        await pipeline(originalResponse.body, res);
+    }
+    catch (err) {
+        if (err?.name === 'AbortError') {
+            if (!res.headersSent) {
+                res.status(504).send({
+                    error: timeoutMs
+                        ? `Proxy request timed out after ${timeoutMs}ms`
+                        : 'Proxy request aborted'
+                });
+            } else {
+                res.end();
+            }
+            return;
+        }
+        next(err);
+        return;
+    } finally {
+        timeout.cleanup();
+    }
+}
 
 // let accessTokenCache = {
 //     token: null,
@@ -2325,13 +2492,15 @@ async function hashJSON(json){
 // app.get('/proxy2', reverseProxyFunc_get);
 // app.get('/hub-proxy/*', hubProxyFunc);
 
-// app.post('/proxy', reverseProxyFunc);
-// app.post('/proxy2', reverseProxyFunc);
-// app.put('/proxy', reverseProxyFunc);
-// app.put('/proxy2', reverseProxyFunc);
-// app.delete('/proxy', reverseProxyFunc);
-// app.delete('/proxy2', reverseProxyFunc);
-// app.post('/hub-proxy/*', hubProxyFunc);
+app.post('/proxy', reverseProxyFunc);
+app.post('/proxy2', reverseProxyFunc);
+app.put('/proxy', reverseProxyFunc);
+app.put('/proxy2', reverseProxyFunc);
+app.patch('/proxy', reverseProxyFunc);
+app.patch('/proxy2', reverseProxyFunc);
+app.delete('/proxy', reverseProxyFunc);
+app.delete('/proxy2', reverseProxyFunc);
+app.post('/hub-proxy/*', hubProxyFunc);
 
 // --- Proxy Stream Job endpoints ---
 // app.post('/proxy-stream-jobs', async (req, res) => {
@@ -2592,15 +2761,102 @@ async function hashJSON(json){
 //     }
 // })
 
-// app.post('/api/crypto', async (req, res) => {
-//     try {
-//         const hash = nodeCrypto.createHash('sha256')
-//         hash.update(Buffer.from(req.body.data, 'utf-8'))
-//         res.send(hash.digest('hex'))
-//     } catch (error) {
-//         res.status(500).send({ error: 'Crypto operation failed' });
-//     }
-// })
+app.post('/api/crypto', async (req, res) => {
+    try {
+        const hash = nodeCrypto.createHash('sha256')
+        hash.update(Buffer.from(req.body.data, 'utf-8'))
+        res.send(hash.digest('hex'))
+    } catch (error) {
+        res.status(500).send({ error: 'Crypto operation failed' });
+    }
+})
+
+// Vertex / google-service-account access tokens. The browser cannot sign the
+// RS256 JWT itself: crypto.subtle needs a Secure Context that HTTP remote
+// access lacks, and node:crypto isn't in the client bundle. So the client
+// forwards the SA JSON here and the server signs + exchanges it. Google's token
+// response is forwarded verbatim so the client maps statuses unchanged.
+// Never log the SA JSON / private key / assertion / OAuth body.
+const GOOGLE_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token'
+app.post('/api/model-preset/google-service-account/token', async (req, res) => {
+    if (!await checkAuth(req, res)) return
+    try {
+        const serviceAccountJson = req.body && req.body.serviceAccountJson
+        const scope = (req.body && typeof req.body.scope === 'string' && req.body.scope.length > 0)
+            ? req.body.scope
+            : 'https://www.googleapis.com/auth/cloud-platform'
+        if (typeof serviceAccountJson !== 'string' || serviceAccountJson.length === 0) {
+            res.status(400).send({ error: 'serviceAccountJson required' })
+            return
+        }
+        let sa
+        try {
+            sa = JSON.parse(serviceAccountJson)
+        } catch {
+            res.status(400).send({ error: 'invalid service account JSON' })
+            return
+        }
+        const clientEmail = sa && sa.client_email
+        const privateKey = sa && sa.private_key
+        const kid = sa && sa.private_key_id
+        const tokenUri = (sa && typeof sa.token_uri === 'string' && sa.token_uri.length > 0)
+            ? sa.token_uri
+            : GOOGLE_OAUTH_TOKEN_URI
+        if (typeof clientEmail !== 'string' || typeof privateKey !== 'string') {
+            res.status(400).send({ error: 'service account missing client_email / private_key' })
+            return
+        }
+        // SSRF / signed-JWT exfiltration guard: only Google's documented endpoint.
+        if (tokenUri !== GOOGLE_OAUTH_TOKEN_URI) {
+            res.status(400).send({ error: 'unsupported token_uri' })
+            return
+        }
+        const nowSec = Math.floor(Date.now() / 1000)
+        const header = { alg: 'RS256', typ: 'JWT' }
+        if (typeof kid === 'string' && kid.length > 0) header.kid = kid
+        const payload = { iss: clientEmail, scope, aud: tokenUri, iat: nowSec, exp: nowSec + 3600 }
+        const signingInput =
+            `${Buffer.from(JSON.stringify(header)).toString('base64url')}.` +
+            `${Buffer.from(JSON.stringify(payload)).toString('base64url')}`
+        let signature
+        try {
+            const signer = nodeCrypto.createSign('RSA-SHA256')
+            signer.update(signingInput)
+            signer.end()
+            signature = signer.sign(privateKey).toString('base64url')
+        } catch {
+            res.status(400).send({ error: 'failed to sign with the provided private key' })
+            return
+        }
+        const assertion = `${signingInput}.${signature}`
+
+        let googleRes
+        try {
+            googleRes = await fetch(tokenUri, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    Accept: 'application/json',
+                },
+                body: new URLSearchParams({
+                    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                    assertion,
+                }).toString(),
+            })
+        } catch {
+            res.status(502).send({ error: 'OAuth token endpoint unreachable' })
+            return
+        }
+
+        // Forward Google's status + body verbatim (client maps errors).
+        const text = await googleRes.text().catch(() => '')
+        const contentType = googleRes.headers.get('content-type')
+        if (contentType) res.set('content-type', contentType)
+        res.status(googleRes.status).send(text)
+    } catch {
+        res.status(500).send({ error: 'service account token exchange failed' })
+    }
+})
 
 
 // app.post('/api/set_password', async (req, res) => {
@@ -3761,19 +4017,33 @@ async function hashJSON(json){
 //     return { hexFiles, count: hexFiles.length, totalSize, hasDatabase };
 // }
 
-// function clearExistingData() {
-//     kvDelPrefix('assets/');
-//     kvDelPrefix('inlay/');
-//     kvDelPrefix('inlay_thumb/');
-//     kvDelPrefix('inlay_meta/');
-//     kvDelPrefix('inlay_info/');
-//     clearEntities();
-// }
+function clearExistingData() {
+    kvDelPrefix('assets/');
+    kvDelPrefix('inlay/');
+    kvDelPrefix('inlay_thumb/');
+    kvDelPrefix('inlay_meta/');
+    kvDelPrefix('inlay_info/');
+    // Composer drafts aren't part of a save folder; clear stale ones on import.
+    kvDelPrefix('drafts/');
+    // Drop the previous user's remote payloads. The new save folder usually
+    // brings its own remotes/<id>.local.bin files (INSERT OR REPLACE), but if
+    // the imported character ids reuse names from the prior user without
+    // shipping a matching payload, the migration's resolveRemote would silently
+    // stitch in stale cross-user data. Wiping here ensures only payloads
+    // that arrived in this import survive.
+    kvDelPrefix('remotes/');
+    // Clear remote-block migration marker — newly imported database.bin may
+    // contain REMOTE blocks (it usually does, since save-folder imports
+    // preserve upstream's split-character format) and we want the migration
+    // to re-evaluate against the new contents on the next ensureChatStore.
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    clearEntities();
+}
 
-// async function importHexFilesFromDir(dirPath) {
-//     const { hexFiles, hasDatabase } = scanHexFilesInDir(dirPath);
-//     if (hexFiles.length === 0) return { imported: 0 };
-//     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
+async function importHexFilesFromDir(dirPath) {
+    const { hexFiles, hasDatabase } = scanHexFilesInDir(dirPath);
+    if (hexFiles.length === 0) return { imported: 0 };
+    if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
 //     await flushPendingDb();
 //     createBackupAndRotate();
@@ -3784,15 +4054,18 @@ async function hashJSON(json){
 //     );
 //     const now = Date.now();
 
-//     const run = sqliteDb.transaction(() => {
-//         clearExistingData();
-//         for (const hexFile of hexFiles) {
-//             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
-//             const value = readFileSync(path.join(dirPath, hexFile));
-//             insert.run(key, value, now);
-//         }
-//     });
-//     run();
+    const run = sqliteDb.transaction(() => {
+        clearExistingData();
+        for (const hexFile of hexFiles) {
+            const key = Buffer.from(hexFile, 'hex').toString('utf-8');
+            const value = readFileSync(path.join(dirPath, hexFile));
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            insert.run(key, value, now);
+        }
+    });
+    run();
 
 //     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
 //     return { imported: hexFiles.length };
@@ -3812,13 +4085,16 @@ async function hashJSON(json){
 //     );
 //     const now = Date.now();
 
-//     const run = sqliteDb.transaction(() => {
-//         clearExistingData();
-//         for (const { key, value } of entries) {
-//             insert.run(key, value, now);
-//         }
-//     });
-//     run();
+    const run = sqliteDb.transaction(() => {
+        clearExistingData();
+        for (const { key, value } of entries) {
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            insert.run(key, value, now);
+        }
+    });
+    run();
 
 //     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
 //     return { imported: entries.length };
@@ -3956,34 +4232,714 @@ async function hashJSON(json){
 //     }
 // });
 
-// app.post('/api/migrate/save-folder/cleanup/execute', async (req, res, next) => {
-//     if (!await checkAuth(req, res)) return;
-//     if (!checkActiveSession(req, res)) return;
-//     try {
-//         if (!existsSync(migrationMarkerPath)) {
-//             res.status(400).json({ error: 'Migration has not been completed yet' });
-//             return;
-//         }
-//         const { hexFiles } = scanHexFilesInDir(savePath);
-//         let removed = 0;
-//         let freedBytes = 0;
-//         for (const f of hexFiles) {
-//             try {
-//                 const filePath = path.join(savePath, f);
-//                 const stat = require('fs').statSync(filePath);
-//                 unlinkSync(filePath);
-//                 freedBytes += stat.size;
-//                 removed++;
-//             } catch { /* skip unremovable files */ }
-//         }
-//         res.json({ ok: true, removed, freedBytes });
-//     } catch (error) {
-//         next(error);
-//     }
-// });
+app.post('/api/migrate/save-folder/cleanup/execute', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        if (!existsSync(migrationMarkerPath)) {
+            res.status(400).json({ error: 'Migration has not been completed yet' });
+            return;
+        }
+        const { hexFiles } = scanHexFilesInDir(savePath);
+        let removed = 0;
+        let freedBytes = 0;
+        for (const f of hexFiles) {
+            try {
+                const filePath = path.join(savePath, f);
+                const stat = require('fs').statSync(filePath);
+                unlinkSync(filePath);
+                freedBytes += stat.size;
+                removed++;
+            } catch { /* skip unremovable files */ }
+        }
+        res.json({ ok: true, removed, freedBytes });
+    } catch (error) {
+        next(error);
+    }
+});
 
-// // ── Inlay bulk compression endpoint ──────────────────────────────────────────
-// const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
+// ── Storage dashboard endpoints ──────────────────────────────────────────────
+
+const DB_BLOB_KEY = 'database/database.bin';
+const DB_BACKUP_PREFIX = 'database/dbbackup-';
+const ASSET_PREFIXES = ['assets/', 'remotes/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/'];
+
+function statsBasename(s) {
+    if (!s) return '';
+    return String(s).replace(/\\/g, '/').split('/').pop();
+}
+
+// Mirrors src/ts/globalApi.svelte.ts:getUncleanables — every asset reference reachable from the DB.
+function buildUncleanableSet(dbObj) {
+    const set = new Set();
+    const add = (v) => {
+        const bn = statsBasename(v);
+        if (bn) set.add(bn);
+    };
+    if (!dbObj) return set;
+    add(dbObj.customBackground);
+    add(dbObj.userIcon);
+    if (Array.isArray(dbObj.characters)) {
+        for (const cha of dbObj.characters) {
+            if (!cha) continue;
+            add(cha.image);
+            if (Array.isArray(cha.emotionImages)) for (const em of cha.emotionImages) add(em?.[1]);
+            if (Array.isArray(cha.additionalAssets)) for (const em of cha.additionalAssets) add(em?.[1]);
+            if (cha.vits?.files) for (const k of Object.keys(cha.vits.files)) add(cha.vits.files[k]);
+            if (Array.isArray(cha.ccAssets)) for (const a of cha.ccAssets) add(a?.uri);
+        }
+    }
+    if (Array.isArray(dbObj.modules)) {
+        for (const m of dbObj.modules) if (Array.isArray(m?.assets)) for (const a of m.assets) add(a?.[1]);
+    }
+    if (Array.isArray(dbObj.personas)) for (const p of dbObj.personas) add(p?.icon);
+    if (Array.isArray(dbObj.characterOrder)) {
+        for (const item of dbObj.characterOrder) {
+            if (item && typeof item === 'object' && 'imgFile' in item) add(item.imgFile);
+        }
+    }
+    return set;
+}
+
+function statSafe(p) {
+    try { return require('fs').statSync(p); } catch { return null; }
+}
+
+async function diskFreeStat(dirPath) {
+    try {
+        const sf = await fs.statfs(dirPath);
+        return { free: sf.bsize * sf.bavail, total: sf.bsize * sf.blocks };
+    } catch { return { free: null, total: null }; }
+}
+
+// Sum the on-disk inlay payload (image files + sidecar JSONs in save/inlays).
+// Returns 0 if the directory is missing. Used by both the backup-size
+// estimator and the dashboard inlay total — kv inlay/* prefixes don't
+// reflect filesystem bytes after the inlay→fs migration.
+async function sumInlayFsBytes() {
+    let total = 0;
+    try {
+        const inlayFiles = await listInlayFiles();
+        await Promise.all(inlayFiles.map(async (entry) => {
+            try {
+                const st = await fs.stat(entry.filePath);
+                total += st.size;
+            } catch { /* missing — skip */ }
+            try {
+                const sst = await fs.stat(getInlaySidecarPath(entry.id));
+                total += sst.size;
+            } catch { /* sidecar may not exist */ }
+        }));
+    } catch { /* dir missing */ }
+    return total;
+}
+
+// Estimated server-backup size — mirrors the enumeration in
+// /api/backup/server/save without writing anything. Inlay files live on the
+// filesystem (post-migration), so we have to fs.stat them rather than read
+// kvSize. Cost: ~5-50 ms typical, ~200 ms for users with thousands of inlays.
+async function estimateServerBackupSize() {
+    let total = 0;
+    total += kvSize(DB_BLOB_KEY) || 0;
+    for (const it of kvListWithSizes('assets/')) total += it.size;
+    for (const it of kvListWithSizes('inlay_meta/')) total += it.size;
+    for (const e of listColdStorageBackupEntries()) total += e.size;
+    total += await sumInlayFsBytes();
+    return total;
+}
+
+app.get('/api/db/stats', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const saveDir = path.join(process.cwd(), 'save');
+        const dbFilePath = path.join(saveDir, 'risuai.db');
+        const walPath = dbFilePath + '-wal';
+        const shmPath = dbFilePath + '-shm';
+
+        const files = {
+            db: statSafe(dbFilePath)?.size ?? 0,
+            wal: statSafe(walPath)?.size ?? 0,
+            shm: statSafe(shmPath)?.size ?? 0,
+        };
+
+        const disk = await diskFreeStat(saveDir);
+        // Backup destination disk — same as save/ in the default config but
+        // can diverge when the user points backupsDir at a different mount.
+        // Surfaced separately so backup-side warnings target the right disk.
+        // `sameAsSaveDir` is true when both paths land on the same filesystem
+        // (compared by Stat.dev). Dashboard uses this to decide whether to
+        // count file backups against the save/ disk in the storage chart.
+        let backupDisk;
+        if (backupsDir === DEFAULT_BACKUPS_DIR) {
+            backupDisk = { ...disk, path: backupsDir, sameAsSaveDir: true };
+        } else {
+            const bDisk = await diskFreeStat(backupsDir);
+            let sameAsSaveDir = false;
+            try {
+                const saveStat = require('fs').statSync(saveDir);
+                const bStat = require('fs').statSync(backupsDir);
+                sameAsSaveDir = saveStat.dev === bStat.dev;
+            } catch { /* non-fatal */ }
+            backupDisk = { ...bDisk, path: backupsDir, sameAsSaveDir };
+        }
+
+        const pageSize = sqliteDb.pragma('page_size', { simple: true });
+        const pageCount = sqliteDb.pragma('page_count', { simple: true });
+        const freelistCount = sqliteDb.pragma('freelist_count', { simple: true });
+        const journalMode = sqliteDb.pragma('journal_mode', { simple: true });
+        const autoVacuum = sqliteDb.pragma('auto_vacuum', { simple: true });
+        const reclaimable = freelistCount * pageSize;
+
+        const dbBlobSize = kvSize(DB_BLOB_KEY) || 0;
+
+        // Physical storage of the chunked DB blob (and all snapshots, which share
+        // chunks). This is where the blob bytes actually live post-chunking — kv
+        // holds only a tiny marker, so the chart must count this table separately.
+        const chunkStat = sqliteDb.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(data)), 0) AS b FROM chunks').get();
+        // Bytes the next gc() would reclaim (true orphans + chunks pinned only by
+        // stale/raw-overwritten manifests) — drives the Optimize button.
+        const orphanChunkBytes = reclaimableChunkBytes();
+        const liveChunked = isDbBlobChunked();
+
+        // Prefix breakdown — split database/ into the live blob vs rotated backups.
+        const prefixes = {};
+        prefixes[DB_BLOB_KEY] = { totalSize: dbBlobSize, count: dbBlobSize > 0 ? 1 : 0 };
+        const backupKeys = kvList(DB_BACKUP_PREFIX);
+        let backupTotal = 0;
+        let backupOldest = null, backupNewest = null;
+        for (const k of backupKeys) {
+            const sz = kvSize(k) || 0;
+            backupTotal += sz;
+            const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
+            if (Number.isFinite(tsRaw)) {
+                const ts = tsRaw * 100;
+                if (!backupOldest || ts < backupOldest) backupOldest = ts;
+                if (!backupNewest || ts > backupNewest) backupNewest = ts;
+            }
+        }
+        prefixes[DB_BACKUP_PREFIX] = { totalSize: backupTotal, count: backupKeys.length };
+        for (const p of ASSET_PREFIXES) {
+            const items = kvListWithSizes(p);
+            let total = 0;
+            for (const it of items) total += it.size;
+            prefixes[p] = { totalSize: total, count: items.length };
+        }
+
+        const kvRows = sqliteDb.prepare('SELECT COUNT(*) AS c FROM kv').get().c;
+        const kvTotalBytes = sqliteDb.prepare('SELECT COALESCE(SUM(LENGTH(value)), 0) AS s FROM kv').get().s;
+
+        let fileBackups = { count: 0, totalSize: 0, oldest: null, newest: null };
+        try {
+            const entries = await fs.readdir(backupsDir, { withFileTypes: true });
+            for (const e of entries) {
+                if (!e.isFile() || !BACKUP_FILENAME_REGEX.test(e.name)) continue;
+                const st = await fs.stat(path.join(backupsDir, e.name));
+                fileBackups.count++;
+                fileBackups.totalSize += st.size;
+                const ts = st.mtimeMs;
+                if (!fileBackups.oldest || ts < fileBackups.oldest) fileBackups.oldest = ts;
+                if (!fileBackups.newest || ts > fileBackups.newest) fileBackups.newest = ts;
+            }
+        } catch { /* backups dir may not exist */ }
+
+        // Quick estimates from in-memory cache only — never decode the BLOB just for stats.
+        let trashed = { count: 0, expiredCount: 0, available: false };
+        let orphan = { count: 0, totalSize: 0, available: false };
+        const stripped = dbCache[DB_HEX_KEY];
+        if (stripped?.characters) {
+            const now = Date.now();
+            const GRACE = 1000 * 60 * 60 * 24 * 3;
+            for (const c of stripped.characters) {
+                if (c?.trashTime) {
+                    trashed.count++;
+                    if (c.trashTime + GRACE < now) trashed.expiredCount++;
+                }
+            }
+            trashed.available = true;
+        }
+        if (stripped) {
+            const uncleanable = buildUncleanableSet(stripped);
+            for (const it of kvListWithSizes('assets/')) {
+                if (!uncleanable.has(statsBasename(it.key))) {
+                    orphan.count++;
+                    orphan.totalSize += it.size;
+                }
+            }
+            orphan.available = true;
+        }
+
+        const estimatedBackupSize = await estimateServerBackupSize();
+        // Inlay payload now lives on the filesystem (post-migration) rather
+        // than in kv `inlay/*` prefixes. Surface explicitly so the dashboard
+        // chart can include it in the inlay slice instead of underreporting.
+        const inlayFsBytes = await sumInlayFsBytes();
+
+        res.json({
+            files,
+            disk,
+            backupDisk,
+            sqlite: { pageSize, pageCount, freelistCount, reclaimable, journalMode, autoVacuum },
+            chunks: { count: chunkStat.c, bytes: chunkStat.b, orphanBytes: orphanChunkBytes, liveChunked },
+            prefixes,
+            kvRows,
+            kvTotalBytes,
+            estimatedBackupSize,
+            inlayFsBytes,
+            backups: {
+                kv: { count: backupKeys.length, totalSize: backupTotal, oldest: backupOldest, newest: backupNewest },
+                file: fileBackups,
+            },
+            trashed,
+            orphan,
+            etag: dbEtag,
+        });
+    } catch (err) { next(err); }
+});
+
+app.get('/api/db/stats/characters', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        await ensureChatStore();
+        const raw = kvGet(DB_BLOB_KEY);
+        if (!raw) {
+            res.json({ characters: [], orphan: { count: 0, totalSize: 0 }, chatBytesNote: 'estimate' });
+            return;
+        }
+        const dbObj = await decodeRisuSave(raw);
+
+        const assetSize = new Map();
+        for (const it of kvListWithSizes('assets/')) {
+            assetSize.set(statsBasename(it.key), it.size);
+        }
+        // remotes/<chaId>.local.bin (+ optional .meta sidecar) → bucket by chaId.
+        const remoteSize = new Map();
+        for (const it of kvListWithSizes('remotes/')) {
+            const bn = statsBasename(it.key).replace(/\.meta$/, '');
+            const chaId = bn.replace(/\.local\.bin$/, '');
+            if (chaId) remoteSize.set(chaId, (remoteSize.get(chaId) || 0) + it.size);
+        }
+
+        const claimed = new Set();
+        const characters = [];
+        const list = Array.isArray(dbObj.characters) ? dbObj.characters : [];
+        for (const cha of list) {
+            if (!cha) continue;
+            const refs = [];
+            const collect = (v) => { if (v) refs.push(statsBasename(v)); };
+            collect(cha.image);
+            if (Array.isArray(cha.emotionImages)) for (const em of cha.emotionImages) collect(em?.[1]);
+            if (Array.isArray(cha.additionalAssets)) for (const em of cha.additionalAssets) collect(em?.[1]);
+            if (cha.vits?.files) for (const k of Object.keys(cha.vits.files)) collect(cha.vits.files[k]);
+            if (Array.isArray(cha.ccAssets)) for (const a of cha.ccAssets) collect(a?.uri);
+
+            // Same asset shared across characters is attributed to the first one we see — avoids double-counting.
+            let imgBytes = 0;
+            for (const bn of refs) {
+                if (!bn || claimed.has(bn)) continue;
+                const sz = assetSize.get(bn);
+                if (sz != null) {
+                    imgBytes += sz;
+                    claimed.add(bn);
+                }
+            }
+            const remoteBytes = remoteSize.get(cha.chaId) || 0;
+
+            let chatBytes = 0;
+            const charChats = fullChatStore?.get(cha.chaId);
+            if (charChats) {
+                for (const chat of charChats.values()) {
+                    try { chatBytes += JSON.stringify(chat).length; } catch { /* skip un-serializable */ }
+                }
+            }
+
+            // Card body = the character row minus chats (which we count separately).
+            // Asset URIs themselves are tiny strings — leaving them in card body is fine.
+            let cardBytes = 0;
+            try {
+                const { chats: _drop, ...body } = cha;
+                cardBytes = JSON.stringify(body).length;
+            } catch { /* skip un-serializable */ }
+
+            characters.push({
+                chaId: cha.chaId || '',
+                name: cha.name || '',
+                image: cha.image || '',
+                trashed: !!cha.trashTime,
+                cardBytes,
+                imgBytes: imgBytes + remoteBytes,
+                chatBytes,
+                totalBytes: cardBytes + imgBytes + remoteBytes + chatBytes,
+            });
+        }
+
+        const uncleanable = buildUncleanableSet(dbObj);
+        let orphanCount = 0, orphanTotal = 0;
+        for (const it of kvListWithSizes('assets/')) {
+            if (!uncleanable.has(statsBasename(it.key))) {
+                orphanCount++;
+                orphanTotal += it.size;
+            }
+        }
+
+        characters.sort((a, b) => b.totalBytes - a.totalBytes);
+        res.json({
+            characters,
+            orphan: { count: orphanCount, totalSize: orphanTotal },
+            chatBytesNote: 'JSON.stringify estimate; on-disk msgpack ~0.6×',
+            etag: dbEtag,
+        });
+    } catch (err) { next(err); }
+});
+
+// Per-module breakdown — modules live inside database.bin (no separate kv keys
+// for module bodies), so size = JSON.stringify of the module + sum of its
+// referenced assets. Assets attribution is independent from /characters; an
+// asset shared between a character and a module would be counted in both.
+app.get('/api/db/stats/modules', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const raw = kvGet(DB_BLOB_KEY);
+        if (!raw) {
+            res.json({ modules: [] });
+            return;
+        }
+        const dbObj = await decodeRisuSave(raw);
+        const list = Array.isArray(dbObj.modules) ? dbObj.modules : [];
+
+        const assetSize = new Map();
+        for (const it of kvListWithSizes('assets/')) {
+            assetSize.set(statsBasename(it.key), it.size);
+        }
+
+        const modules = [];
+        for (const m of list) {
+            if (!m) continue;
+
+            let bodyBytes = 0;
+            try {
+                const { assets: _drop, ...body } = m;
+                bodyBytes = JSON.stringify(body).length;
+            } catch { /* skip un-serializable */ }
+
+            let assetBytes = 0;
+            const seen = new Set();
+            if (Array.isArray(m.assets)) {
+                for (const a of m.assets) {
+                    const bn = statsBasename(a?.[1]);
+                    if (!bn || seen.has(bn)) continue;
+                    seen.add(bn);
+                    const sz = assetSize.get(bn);
+                    if (sz != null) assetBytes += sz;
+                }
+            }
+
+            modules.push({
+                id: m.id || m.namespace || m.name || '',
+                name: m.name || m.namespace || '',
+                bodyBytes,
+                assetBytes,
+                totalBytes: bodyBytes + assetBytes,
+            });
+        }
+
+        modules.sort((a, b) => b.totalBytes - a.totalBytes);
+        res.json({ modules, etag: dbEtag });
+    } catch (err) { next(err); }
+});
+
+app.post('/api/db/optimize', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const saveDir = path.join(process.cwd(), 'save');
+        const dbFilePath = path.join(saveDir, 'risuai.db');
+        const preDbSize = statSafe(dbFilePath)?.size ?? 0;
+
+        const { free } = await diskFreeStat(saveDir);
+        if (preDbSize > 0 && free != null && free < preDbSize * 1.2) {
+            return res.status(400).json({
+                error: 'Insufficient disk space for VACUUM',
+                required: Math.ceil(preDbSize * 1.2),
+                free,
+            });
+        }
+
+        const result = await queueStorageOperation(async () => {
+            await flushPendingDb();
+            const t0 = Date.now();
+            // Reclaim chunks orphaned by edits/snapshot rotation before VACUUM, so
+            // their pages get compacted in the same pass. Serialized with saves by
+            // the surrounding queueStorageOperation.
+            let gcDeleted = 0;
+            try { gcDeleted = gcChunks(); } catch (e) { logger.warn('[Optimize] chunk gc failed:', e?.message || e); }
+            try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] checkpoint failed:', e?.message || e); }
+            sqliteDb.exec('VACUUM');
+            // VACUUM streams the whole DB through the WAL; without this checkpoint the
+            // -wal file stays inflated until the next 5-min background TRUNCATE.
+            try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] post-VACUUM checkpoint failed:', e?.message || e); }
+            const elapsed = Date.now() - t0;
+            const postDbSize = statSafe(dbFilePath)?.size ?? 0;
+            return {
+                ok: true,
+                elapsedMs: elapsed,
+                preDbSize,
+                postDbSize,
+                reclaimed: Math.max(0, preDbSize - postDbSize),
+                chunksReclaimed: gcDeleted,
+            };
+        });
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
+app.post('/api/db/wal-checkpoint', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const saveDir = path.join(process.cwd(), 'save');
+        const walFilePath = path.join(saveDir, 'risuai.db-wal');
+        const preWalSize = statSafe(walFilePath)?.size ?? 0;
+
+        const result = await queueStorageOperation(async () => {
+            await flushPendingDb();
+            const t0 = Date.now();
+            checkpointWal('TRUNCATE');
+            const elapsed = Date.now() - t0;
+            const postWalSize = statSafe(walFilePath)?.size ?? 0;
+            return {
+                ok: true,
+                elapsedMs: elapsed,
+                preWalSize,
+                postWalSize,
+                reclaimed: Math.max(0, preWalSize - postWalSize),
+            };
+        });
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
+// ── Snapshot list (database/dbbackup-* keys) ─────────────────────────────────
+
+app.get('/api/db/snapshots/limits', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const { maxCount, maxBytes } = getSnapshotLimits();
+        const usage = snapshotUsage();
+        res.json({
+            maxCount,
+            maxBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
+            bounds: {
+                minCount: SNAPSHOT_LIMIT_MIN_COUNT,
+                maxCount: SNAPSHOT_LIMIT_MAX_COUNT,
+                minBytes: SNAPSHOT_LIMIT_MIN_BYTES,
+                maxBytes: SNAPSHOT_LIMIT_MAX_BYTES,
+            },
+            defaults: {
+                count: SNAPSHOT_LIMIT_DEFAULT_COUNT,
+                bytes: SNAPSHOT_LIMIT_DEFAULT_BYTES,
+            },
+        });
+    } catch (err) { next(err); }
+});
+
+app.put('/api/db/snapshots/limits', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const rawCount = Number(req.body?.maxCount);
+        const rawBytes = Number(req.body?.maxBytes);
+        if (!Number.isFinite(rawCount) || rawCount < SNAPSHOT_LIMIT_MIN_COUNT || rawCount > SNAPSHOT_LIMIT_MAX_COUNT) {
+            return res.status(400).json({ error: `maxCount out of range (${SNAPSHOT_LIMIT_MIN_COUNT}-${SNAPSHOT_LIMIT_MAX_COUNT})` });
+        }
+        if (!Number.isFinite(rawBytes) || rawBytes < SNAPSHOT_LIMIT_MIN_BYTES || rawBytes > SNAPSHOT_LIMIT_MAX_BYTES) {
+            return res.status(400).json({ error: `maxBytes out of range` });
+        }
+        const maxCount = Math.floor(rawCount);
+        const maxBytes = Math.floor(rawBytes);
+        kvSet(SNAPSHOT_LIMIT_COUNT_KEY, Buffer.from(String(maxCount), 'utf-8'));
+        kvSet(SNAPSHOT_LIMIT_BYTES_KEY, Buffer.from(String(maxBytes), 'utf-8'));
+        const trim = trimSnapshotsToLimits();
+        const usage = snapshotUsage();
+        res.json({
+            maxCount, maxBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
+            removed: trim.removed,
+        });
+    } catch (err) { next(err); }
+});
+
+app.get('/api/db/snapshots', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const out = kvList(DB_BACKUP_PREFIX).map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+            const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
+            // Logical size — the full data this snapshot represents (the whole DB),
+            // not its marginal on-disk cost. Users expect "this backup = my 53 MB
+            // DB"; the dedup win is shown once, as the section's savings figure.
+            // (kvSize reassembles via the manifest; the marker's 13 bytes are not
+            // what a user wants to see for a full backup.) Trimming still sizes by
+            // snapshotFootprint in db.cjs, so this display change can't over-trim.
+            return { key, size: kvSize(key) || 0, timestamp: ts };
+        }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
+        res.json({ snapshots: out });
+    } catch (err) { next(err); }
+});
+
+app.delete('/api/db/snapshots', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const key = typeof req.query?.key === 'string' ? req.query.key : '';
+        // Restrict to snapshot prefix — never let this endpoint touch other kv keys.
+        if (!key.startsWith(DB_BACKUP_PREFIX)) {
+            return res.status(400).json({ error: 'Invalid snapshot key' });
+        }
+        kvDel(key);
+        res.json({ ok: true });
+    } catch (err) { next(err); }
+});
+
+// Restore a snapshot atomically server-side: copy snapshot blob → live blob,
+// invalidate caches, rebuild chat store. Client-side setDatabase + reload is
+// racy because the patch-sync save loop is debounced and the reload can fire
+// before the snapshot data lands on disk.
+app.post('/api/db/snapshots/restore', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const key = typeof req.body?.key === 'string' ? req.body.key : '';
+        if (!key.startsWith(DB_BACKUP_PREFIX)) {
+            return res.status(400).json({ error: 'Invalid snapshot key' });
+        }
+        const blob = kvGet(key);
+        if (!blob) {
+            return res.status(404).json({ error: 'Snapshot not found' });
+        }
+        await queueStorageOperation(async () => {
+            // Drain any pending debounced persist first — same pattern as
+            // /api/db/optimize. Without this, an in-flight save could land
+            // after kvCopyValue and overwrite the restored snapshot.
+            await flushPendingDb();
+            kvCopyValue(key, DB_BLOB_KEY);
+            invalidateDbCache();
+            // Snapshot may pre-date the remote-block migration. Clear the marker
+            // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
+            // bytes instead of skipping based on the prior post-migration state.
+            kvDel(REMOTE_MIGRATION_MARKER_KEY);
+            // Pre-warm chat store from the just-restored blob so subsequent
+            // /api/read fetches and patch-sync baselines see the new data.
+            // Use decodeDatabaseWithPersistentChatIds so it runs the migration
+            // (now unmarked) and refreshes stale raw if the snapshot was a
+            // REMOTE-block format.
+            try {
+                const raw = kvGet(DB_BLOB_KEY);
+                if (raw) {
+                    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
+                        createBackup: false,
+                    });
+                    initChatStore(dbObj);
+                    // Migration may have rewritten database.bin — etag must
+                    // reflect the post-migration bytes the next /api/read sends.
+                    const finalRaw = kvGet(DB_BLOB_KEY);
+                    if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
+                }
+            } catch (e) {
+                logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
+            }
+        });
+        res.json({ ok: true });
+    } catch (err) { next(err); }
+});
+
+// ── Boot-time backup reminder ───────────────────────────────────────────────
+
+const BOOT_REMINDER_KEY = 'config/boot-backup-reminder';
+
+function readBootReminder() {
+    try {
+        const raw = kvGet(BOOT_REMINDER_KEY);
+        if (!raw) return false;
+        return Buffer.from(raw).toString('utf-8').trim() === '1';
+    } catch { return false; }
+}
+
+app.get('/api/backup/boot-reminder', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        res.json({ enabled: readBootReminder() });
+    } catch (err) { next(err); }
+});
+
+app.put('/api/backup/boot-reminder', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const enabled = !!req.body?.enabled;
+        kvSet(BOOT_REMINDER_KEY, Buffer.from(enabled ? '1' : '0', 'utf-8'));
+        res.json({ enabled });
+    } catch (err) { next(err); }
+});
+
+// ── Backup directory configuration ──────────────────────────────────────────
+
+app.get('/api/backup/server/path', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        res.json({
+            path: backupsDir,
+            default: DEFAULT_BACKUPS_DIR,
+            isDefault: backupsDir === DEFAULT_BACKUPS_DIR,
+        });
+    } catch (err) { next(err); }
+});
+
+app.put('/api/backup/server/path', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const next = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+        if (!next) {
+            return res.status(400).json({ error: 'Path required' });
+        }
+        const resolved = path.resolve(next);
+        if (isManagedBackupPath(resolved)) {
+            return res.status(400).json({
+                error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
+            });
+        }
+        // Ensure parent exists / target is writable. Create the dir if missing.
+        try {
+            if (!existsSync(resolved)) {
+                mkdirSync(resolved, { recursive: true });
+            }
+            // Probe writability with a tmpfile.
+            const probe = path.join(resolved, `.risu-write-probe-${Date.now()}`);
+            require('fs').writeFileSync(probe, '');
+            require('fs').unlinkSync(probe);
+        } catch (e) {
+            return res.status(400).json({ error: 'Path is not writable: ' + (e?.message || String(e)) });
+        }
+        const previous = backupsDir;
+        backupsDir = resolved;
+        kvSet(BACKUP_PATH_CONFIG_KEY, Buffer.from(resolved, 'utf-8'));
+        writeBackupPathMarker(resolved);
+        res.json({
+            path: backupsDir,
+            previous,
+            default: DEFAULT_BACKUPS_DIR,
+            isDefault: backupsDir === DEFAULT_BACKUPS_DIR,
+        });
+    } catch (err) { next(err); }
+});
+
+// ── Inlay bulk compression endpoint ──────────────────────────────────────────
+const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 
 // app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
 //     if (!checkActiveSession(req, res)) return;
