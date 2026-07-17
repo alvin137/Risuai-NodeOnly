@@ -1,7 +1,8 @@
 import { changeFullscreen, checkNullish } from "./util"
 import { v4 as uuidv4 } from 'uuid';
 import { get } from "svelte/store";
-import { setDatabase, defaultSdDataFunc, getDatabase } from "./storage/database.svelte";
+import { setDatabase, defaultSdDataFunc, getDatabase, changeToThemePreset } from "./storage/database.svelte";
+import { chatDraftKey, sweepOrphanDrafts } from "./storage/chatDraft";
 import { checkRisuUpdate } from "./update";
 import { fetchPublicStats } from "./publicStats";
 import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, bootBackupPromptStore } from "./stores.svelte";
@@ -81,6 +82,15 @@ export async function loadData() {
                 }
             }
             if (createdFreshDatabase) {
+                // Brand-new instance (no save file existed): apply the default
+                // theme preset (#0 = PocketRisu Standard) so the active display
+                // settings (zoomsize 120, iconsize, line height, etc.) match the
+                // standard theme instead of upstream's raw DB defaults. setDatabase
+                // creates this preset but never applies it. Gated on
+                // createdFreshDatabase, so migrating/updating users (who already
+                // have a database.bin) are never touched. savecurrent=false skips
+                // saving the default state back over the preset.
+                changeToThemePreset(0, false)
                 const browserLangShort = navigator.language.split('-')[0]
                 const browserLanguageMap: Record<string, string> = {
                     de: 'de',
@@ -468,6 +478,18 @@ async function checkNewFormat(): Promise<void> {
     }
     setDatabase(db);
     checkCharOrder();
+
+    // One-pass cleanup of composer drafts whose chat no longer exists (deleted
+    // chats/characters, trash purge, plugin/script removals). Replaces per-delete
+    // wiring: any orphan, however it was created, is swept here at boot.
+    const validDraftKeys = new Set<string>();
+    for (const char of db.characters) {
+        if (!char?.chaId) continue;
+        for (const chat of char.chats ?? []) {
+            if (chat?.id) validDraftKeys.add(chatDraftKey(char.chaId, chat.id));
+        }
+    }
+    void sweepOrphanDrafts(validDraftKeys);
 }
 
 /**

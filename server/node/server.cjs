@@ -25,7 +25,7 @@ const getVips = () => {
 }
 const { kvGet, kvSet, kvDel, kvList,
         kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
-        db: sqliteDb } = require('./db.cjs');
+        gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware,
@@ -124,7 +124,9 @@ const SNAPSHOT_LIMIT_MIN_COUNT = 1;
 const SNAPSHOT_LIMIT_MAX_COUNT = 100;
 const SNAPSHOT_LIMIT_MIN_BYTES = 10 * 1024 * 1024;        // 10 MB
 const SNAPSHOT_LIMIT_MAX_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
-const BACKUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
+    ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
+    : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
 let lastBackupTime = null;
 
 function readSnapshotConfigInt(key, fallback, min, max) {
@@ -155,10 +157,13 @@ function getSnapshotLimits() {
 // we never end up with zero backups after a config change.
 function trimSnapshotsToLimits() {
     const { maxCount, maxBytes } = getSnapshotLimits();
-    const entries = kvListWithSizes(DB_BACKUP_PREFIX)
-        .map((it) => {
-            const tsRaw = parseInt(it.key.slice(DB_BACKUP_PREFIX.length, -4), 10);
-            return { key: it.key, size: it.size, ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+    // Size each snapshot by its marginal disk cost (chunks not shared with the
+    // live blob), not its logical size — chunked snapshots share chunks, so a
+    // logical measure would over-trim ones that cost almost nothing on disk.
+    const entries = kvList(DB_BACKUP_PREFIX)
+        .map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+            return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
         })
         .sort((a, b) => b.ts - a.ts);
 
@@ -177,6 +182,23 @@ function trimSnapshotsToLimits() {
     }
     for (const key of toDelete) kvDel(key);
     return { kept: entries.length - toDelete.length, removed: toDelete.length };
+}
+
+// Current snapshot count + two totals:
+//   bytes        — marginal disk cost (snapshotFootprint), the SAME measure the
+//                  byte limit/trim uses, so the limit gauge matches what trimming
+//                  sees. kvListWithSizes would report a chunked snapshot's marker.
+//   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
+//                  the snapshots would cost WITHOUT dedup. Drives the "saved by
+//                  deduplication" figure; never used for trimming.
+function snapshotUsage() {
+    const keys = kvList(DB_BACKUP_PREFIX);
+    let bytes = 0, logicalBytes = 0;
+    for (const k of keys) {
+        bytes += snapshotFootprint(k);
+        logicalBytes += (kvSize(k) || 0);
+    }
+    return { count: keys.length, bytes, logicalBytes };
 }
 
 function createBackupAndRotate() {
@@ -765,6 +787,11 @@ if(!existsSync(savePath)){
 // stay where they were); only future backups land at the new path.
 const DEFAULT_BACKUPS_DIR = path.join(process.cwd(), "backups");
 const BACKUP_PATH_CONFIG_KEY = 'config/server-backup-path';
+const MANAGED_BACKUP_PATH_ROOTS = new Set(['server', 'dist', 'scripts', 'bin', 'node_modules', '.update-tmp']);
+// Plaintext marker the updater reads to preserve a custom in-tree backup dir
+// during in-place updates. KV lives inside the SQLite DB so the updater (which
+// runs without npm deps) can't read it; this marker bridges that gap.
+const BACKUP_PATH_MARKER = path.join(savePath, '__backup_path');
 
 function readBackupsDirConfig() {
     try {
@@ -775,11 +802,28 @@ function readBackupsDirConfig() {
     } catch { return DEFAULT_BACKUPS_DIR; }
 }
 
+function writeBackupPathMarker(absPath) {
+    try {
+        require('fs').writeFileSync(BACKUP_PATH_MARKER, absPath, 'utf-8');
+    } catch {
+        // Best-effort; marker absence only means the updater falls back to the
+        // hard-coded `backups` keep — same as before this feature existed.
+    }
+}
+
+function isManagedBackupPath(absPath) {
+    const rel = path.relative(process.cwd(), absPath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    if (!rel) return true;
+    return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0]);
+}
+
 let backupsDir = readBackupsDirConfig();
 if(!existsSync(backupsDir)){
     try { mkdirSync(backupsDir, { recursive: true }); }
     catch { backupsDir = DEFAULT_BACKUPS_DIR; mkdirSync(backupsDir, { recursive: true }); }
 }
+writeBackupPathMarker(backupsDir);
 const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 
 const passwordPath = path.join(process.cwd(), 'save', '__password')
@@ -2168,6 +2212,9 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     kvDelPrefix('inlay_meta/');
     kvDelPrefix('inlay_info/');
     kvDelPrefix('coldstorage/');
+    // Composer drafts are session/device-local and not carried in the backup;
+    // wipe stale ones so an old snapshot's chats don't resurrect later drafts.
+    kvDelPrefix('drafts/');
     // Same reasoning as clearExistingData (save-folder import path): wipe stale
     // remote payloads from the prior user before this backup's contents land.
     // .bin backups never carry REMOTE blocks today, so the migration won't
@@ -2542,6 +2589,10 @@ const reverseProxyFunc = async (req, res, next) => {
         head.delete('clear-site-data');
         head.delete('Cache-Control');
         head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
         const headObj = {};
         for (let [k, v] of head) {
             headObj[k] = v;
@@ -2621,6 +2672,10 @@ const reverseProxyFunc_get = async (req, res, next) => {
         head.delete('clear-site-data');
         head.delete('Cache-Control');
         head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
         const headObj = {};
         for (let [k, v] of head) {
             headObj[k] = v;
@@ -2820,6 +2875,8 @@ app.post('/proxy', reverseProxyFunc);
 app.post('/proxy2', reverseProxyFunc);
 app.put('/proxy', reverseProxyFunc);
 app.put('/proxy2', reverseProxyFunc);
+app.patch('/proxy', reverseProxyFunc);
+app.patch('/proxy2', reverseProxyFunc);
 app.delete('/proxy', reverseProxyFunc);
 app.delete('/proxy2', reverseProxyFunc);
 app.post('/hub-proxy/*', hubProxyFunc);
@@ -3097,6 +3154,93 @@ app.post('/api/crypto', async (req, res) => {
         res.send(hash.digest('hex'))
     } catch (error) {
         res.status(500).send({ error: 'Crypto operation failed' });
+    }
+})
+
+// Vertex / google-service-account access tokens. The browser cannot sign the
+// RS256 JWT itself: crypto.subtle needs a Secure Context that HTTP remote
+// access lacks, and node:crypto isn't in the client bundle. So the client
+// forwards the SA JSON here and the server signs + exchanges it. Google's token
+// response is forwarded verbatim so the client maps statuses unchanged.
+// Never log the SA JSON / private key / assertion / OAuth body.
+const GOOGLE_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token'
+app.post('/api/model-preset/google-service-account/token', async (req, res) => {
+    if (!await checkAuth(req, res)) return
+    try {
+        const serviceAccountJson = req.body && req.body.serviceAccountJson
+        const scope = (req.body && typeof req.body.scope === 'string' && req.body.scope.length > 0)
+            ? req.body.scope
+            : 'https://www.googleapis.com/auth/cloud-platform'
+        if (typeof serviceAccountJson !== 'string' || serviceAccountJson.length === 0) {
+            res.status(400).send({ error: 'serviceAccountJson required' })
+            return
+        }
+        let sa
+        try {
+            sa = JSON.parse(serviceAccountJson)
+        } catch {
+            res.status(400).send({ error: 'invalid service account JSON' })
+            return
+        }
+        const clientEmail = sa && sa.client_email
+        const privateKey = sa && sa.private_key
+        const kid = sa && sa.private_key_id
+        const tokenUri = (sa && typeof sa.token_uri === 'string' && sa.token_uri.length > 0)
+            ? sa.token_uri
+            : GOOGLE_OAUTH_TOKEN_URI
+        if (typeof clientEmail !== 'string' || typeof privateKey !== 'string') {
+            res.status(400).send({ error: 'service account missing client_email / private_key' })
+            return
+        }
+        // SSRF / signed-JWT exfiltration guard: only Google's documented endpoint.
+        if (tokenUri !== GOOGLE_OAUTH_TOKEN_URI) {
+            res.status(400).send({ error: 'unsupported token_uri' })
+            return
+        }
+        const nowSec = Math.floor(Date.now() / 1000)
+        const header = { alg: 'RS256', typ: 'JWT' }
+        if (typeof kid === 'string' && kid.length > 0) header.kid = kid
+        const payload = { iss: clientEmail, scope, aud: tokenUri, iat: nowSec, exp: nowSec + 3600 }
+        const signingInput =
+            `${Buffer.from(JSON.stringify(header)).toString('base64url')}.` +
+            `${Buffer.from(JSON.stringify(payload)).toString('base64url')}`
+        let signature
+        try {
+            const signer = nodeCrypto.createSign('RSA-SHA256')
+            signer.update(signingInput)
+            signer.end()
+            signature = signer.sign(privateKey).toString('base64url')
+        } catch {
+            res.status(400).send({ error: 'failed to sign with the provided private key' })
+            return
+        }
+        const assertion = `${signingInput}.${signature}`
+
+        let googleRes
+        try {
+            googleRes = await fetch(tokenUri, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    Accept: 'application/json',
+                },
+                body: new URLSearchParams({
+                    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                    assertion,
+                }).toString(),
+            })
+        } catch {
+            res.status(502).send({ error: 'OAuth token endpoint unreachable' })
+            return
+        }
+
+        // Forward Google's status + body verbatim (client maps errors).
+        const text = await googleRes.text().catch(() => '')
+        const contentType = googleRes.headers.get('content-type')
+        if (contentType) res.set('content-type', contentType)
+        res.status(googleRes.status).send(text)
+    } catch {
+        res.status(500).send({ error: 'service account token exchange failed' })
     }
 })
 
@@ -4506,6 +4650,8 @@ function clearExistingData() {
     kvDelPrefix('inlay_thumb/');
     kvDelPrefix('inlay_meta/');
     kvDelPrefix('inlay_info/');
+    // Composer drafts aren't part of a save folder; clear stale ones on import.
+    kvDelPrefix('drafts/');
     // Drop the previous user's remote payloads. The new save folder usually
     // brings its own remotes/<id>.local.bin files (INSERT OR REPLACE), but if
     // the imported character ids reuse names from the prior user without
@@ -4540,6 +4686,9 @@ async function importHexFilesFromDir(dirPath) {
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
             const value = readFileSync(path.join(dirPath, hexFile));
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
             insert.run(key, value, now);
         }
     });
@@ -4566,6 +4715,9 @@ async function importHexEntries(entries) {
     const run = sqliteDb.transaction(() => {
         clearExistingData();
         for (const { key, value } of entries) {
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
             insert.run(key, value, now);
         }
     });
@@ -4738,8 +4890,6 @@ app.post('/api/migrate/save-folder/cleanup/execute', async (req, res, next) => {
 const DB_BLOB_KEY = 'database/database.bin';
 const DB_BACKUP_PREFIX = 'database/dbbackup-';
 const ASSET_PREFIXES = ['assets/', 'remotes/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/'];
-// Slightly above 2GB BLOB ceiling — better-sqlite3 throws RangeError near INT_MAX.
-const BLOB_INT_MAX = 2 * 1024 * 1024 * 1024 - 1;
 
 function statsBasename(s) {
     if (!s) return '';
@@ -4869,6 +5019,15 @@ app.get('/api/db/stats', async (req, res, next) => {
 
         const dbBlobSize = kvSize(DB_BLOB_KEY) || 0;
 
+        // Physical storage of the chunked DB blob (and all snapshots, which share
+        // chunks). This is where the blob bytes actually live post-chunking — kv
+        // holds only a tiny marker, so the chart must count this table separately.
+        const chunkStat = sqliteDb.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(data)), 0) AS b FROM chunks').get();
+        // Bytes the next gc() would reclaim (true orphans + chunks pinned only by
+        // stale/raw-overwritten manifests) — drives the Optimize button.
+        const orphanChunkBytes = reclaimableChunkBytes();
+        const liveChunked = isDbBlobChunked();
+
         // Prefix breakdown — split database/ into the live blob vs rotated backups.
         const prefixes = {};
         prefixes[DB_BLOB_KEY] = { totalSize: dbBlobSize, count: dbBlobSize > 0 ? 1 : 0 };
@@ -4947,7 +5106,7 @@ app.get('/api/db/stats', async (req, res, next) => {
             disk,
             backupDisk,
             sqlite: { pageSize, pageCount, freelistCount, reclaimable, journalMode, autoVacuum },
-            blob: { dbSize: dbBlobSize, intMax: BLOB_INT_MAX },
+            chunks: { count: chunkStat.c, bytes: chunkStat.b, orphanBytes: orphanChunkBytes, liveChunked },
             prefixes,
             kvRows,
             kvTotalBytes,
@@ -5135,6 +5294,11 @@ app.post('/api/db/optimize', async (req, res, next) => {
         const result = await queueStorageOperation(async () => {
             await flushPendingDb();
             const t0 = Date.now();
+            // Reclaim chunks orphaned by edits/snapshot rotation before VACUUM, so
+            // their pages get compacted in the same pass. Serialized with saves by
+            // the surrounding queueStorageOperation.
+            let gcDeleted = 0;
+            try { gcDeleted = gcChunks(); } catch (e) { logger.warn('[Optimize] chunk gc failed:', e?.message || e); }
             try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] checkpoint failed:', e?.message || e); }
             sqliteDb.exec('VACUUM');
             // VACUUM streams the whole DB through the WAL; without this checkpoint the
@@ -5148,6 +5312,7 @@ app.post('/api/db/optimize', async (req, res, next) => {
                 preDbSize,
                 postDbSize,
                 reclaimed: Math.max(0, preDbSize - postDbSize),
+                chunksReclaimed: gcDeleted,
             };
         });
         res.json(result);
@@ -5186,13 +5351,13 @@ app.get('/api/db/snapshots/limits', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
         const { maxCount, maxBytes } = getSnapshotLimits();
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const currentBytes = items.reduce((s, it) => s + it.size, 0);
+        const usage = snapshotUsage();
         res.json({
             maxCount,
             maxBytes,
-            currentCount: items.length,
-            currentBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
             bounds: {
                 minCount: SNAPSHOT_LIMIT_MIN_COUNT,
                 maxCount: SNAPSHOT_LIMIT_MAX_COUNT,
@@ -5224,12 +5389,12 @@ app.put('/api/db/snapshots/limits', async (req, res, next) => {
         kvSet(SNAPSHOT_LIMIT_COUNT_KEY, Buffer.from(String(maxCount), 'utf-8'));
         kvSet(SNAPSHOT_LIMIT_BYTES_KEY, Buffer.from(String(maxBytes), 'utf-8'));
         const trim = trimSnapshotsToLimits();
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const currentBytes = items.reduce((s, it) => s + it.size, 0);
+        const usage = snapshotUsage();
         res.json({
             maxCount, maxBytes,
-            currentCount: items.length,
-            currentBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
             removed: trim.removed,
         });
     } catch (err) { next(err); }
@@ -5238,11 +5403,16 @@ app.put('/api/db/snapshots/limits', async (req, res, next) => {
 app.get('/api/db/snapshots', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const out = items.map((it) => {
-            const tsRaw = parseInt(it.key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+        const out = kvList(DB_BACKUP_PREFIX).map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
             const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
-            return { key: it.key, size: it.size, timestamp: ts };
+            // Logical size — the full data this snapshot represents (the whole DB),
+            // not its marginal on-disk cost. Users expect "this backup = my 53 MB
+            // DB"; the dedup win is shown once, as the section's savings figure.
+            // (kvSize reassembles via the manifest; the marker's 13 bytes are not
+            // what a user wants to see for a full backup.) Trimming still sizes by
+            // snapshotFootprint in db.cjs, so this display change can't over-trim.
+            return { key, size: kvSize(key) || 0, timestamp: ts };
         }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
         res.json({ snapshots: out });
     } catch (err) { next(err); }
@@ -5365,6 +5535,11 @@ app.put('/api/backup/server/path', async (req, res, next) => {
             return res.status(400).json({ error: 'Path required' });
         }
         const resolved = path.resolve(next);
+        if (isManagedBackupPath(resolved)) {
+            return res.status(400).json({
+                error: 'Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.',
+            });
+        }
         // Ensure parent exists / target is writable. Create the dir if missing.
         try {
             if (!existsSync(resolved)) {
@@ -5380,6 +5555,7 @@ app.put('/api/backup/server/path', async (req, res, next) => {
         const previous = backupsDir;
         backupsDir = resolved;
         kvSet(BACKUP_PATH_CONFIG_KEY, Buffer.from(resolved, 'utf-8'));
+        writeBackupPathMarker(resolved);
         res.json({
             path: backupsDir,
             previous,
