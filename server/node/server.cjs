@@ -30,8 +30,9 @@ const {
     addLogBatch, queryLogs, clearLogs, countLogs,
     logger, installProcessHandlers, expressErrorMiddleware,
 } = require('./logs.cjs');
+const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, hasRemoteBlocks } = require('./utils.cjs');
+const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks } = require('./utils.cjs');
 const { spawn, execSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
@@ -1097,18 +1098,27 @@ const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 
 // ── Active writer session (single-writer lock) ────────────────────────────────
 // Mirrors the BroadcastChannel-based tab lock on the server side so that the
-// same protection extends across devices. The last client to call /api/session
-// becomes the active writer; older sessions receive 423 on write attempts.
-// let activeSessionId = null // string | null
+// same protection extends across devices. Lock rules live in session-lock.cjs:
+// page loads REGISTER but never steal the lock (an OS-restored phone tab must
+// not kick a PC mid-session); ownership moves on the first WRITE from a
+// freshly-booted session, and only stale sessions get 423.
+const { createSessionLock } = require('./session-lock.cjs');
+const sessionLock = createSessionLock();
 
-// function checkActiveSession(req, res) {
-//     const clientSessionId = req.headers['x-session-id']
-//     if (!clientSessionId) return true  // client without session support
-//     if (!activeSessionId) return true  // no session registered yet
-//     if (clientSessionId === activeSessionId) return true
-//     res.status(423).json({ error: 'Session deactivated' })
-//     return false
-// }
+function checkActiveSession(req, res) {
+    const clientSessionId = req.headers['x-session-id']
+    // The client attaches x-user-active only when a real user gesture happened
+    // recently — automatic writes (boot housekeeping, flush-on-hide) carry no
+    // gesture and must never move the lock (session-lock.cjs rules).
+    const userActive = req.headers['x-user-active'] === '1'
+    const result = sessionLock.checkWrite(typeof clientSessionId === 'string' ? clientSessionId : '', userActive)
+    if (result.tookOver) {
+        console.log('[Session] Write lock taken over by a freshly-booted session')
+    }
+    if (result.ok) return true
+    res.status(423).json({ error: 'Session deactivated' })
+    return false
+}
 
 // // --- Proxy Stream Job constants ---
 // const PROXY_STREAM_DEFAULT_TIMEOUT_MS = 600000;
@@ -1299,6 +1309,8 @@ async function hashJSON(json){
 //     delete normalized['content-length'];
 //     return normalized;
 // }
+// --- Proxy Stream: request/response helpers ---
+// normalizeForwardHeaders (the shared security strip-list) lives in utils.cjs.
 
 // function normalizeProxyResponseHeaders(headers) {
 //     const normalized = {};
@@ -1624,19 +1636,30 @@ async function hashJSON(json){
 //     return { id };
 // }
 
-// function normalizeColdStorageStorageKey(nameOrKey) {
-//     let key = nameOrKey;
-//     if (key.startsWith('coldstorage/')) {
-//         key = key.slice('coldstorage/'.length);
-//     }
-//     if (key.endsWith('.json')) {
-//         key = key.slice(0, -'.json'.length);
-//     }
-//     if (!key || key.includes('/') || isInvalidBackupPathSegment(key)) {
-//         throw new Error(`Invalid cold storage entry name: ${nameOrKey}`);
-//     }
-//     return `coldstorage/${key}`;
-// }
+// Upstream (#1484) writes cold storage backup entries as flat
+// coldstorage_<uuid>.json names; older backups and the runtime KV use
+// coldstorage/<uuid>. Match upstream's UUID pattern for the flat form so
+// ordinary assets that merely start with "coldstorage_" are not captured.
+const COLD_STORAGE_FLAT_NAME_RE = /^coldstorage_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\.json)?$/;
+
+function normalizeColdStorageStorageKey(nameOrKey) {
+    let key = nameOrKey;
+    if (key.startsWith('coldstorage/')) {
+        key = key.slice('coldstorage/'.length);
+    } else {
+        const flat = COLD_STORAGE_FLAT_NAME_RE.exec(key);
+        if (flat) {
+            key = flat[1];
+        }
+    }
+    if (key.endsWith('.json')) {
+        key = key.slice(0, -'.json'.length);
+    }
+    if (!key || key.includes('/') || isInvalidBackupPathSegment(key)) {
+        throw new Error(`Invalid cold storage entry name: ${nameOrKey}`);
+    }
+    return `coldstorage/${key}`;
+}
 
 // function toColdStorageBackupName(storageKey) {
 //     return `${normalizeColdStorageStorageKey(storageKey)}.json`;
@@ -1762,11 +1785,12 @@ async function hashJSON(json){
 //         return name;
 //     }
 
-//     // Upstream backups transport cold storage as coldstorage/<uuid>.json.
-//     // Normalize back to the runtime KV key: coldstorage/<uuid>.
-//     if (name.startsWith('coldstorage/')) {
-//         return normalizeColdStorageStorageKey(name);
-//     }
+    // Upstream backups transport cold storage as coldstorage/<uuid>.json
+    // (pre-#1484) or flat coldstorage_<uuid>.json (#1484 onwards).
+    // Normalize back to the runtime KV key: coldstorage/<uuid>.
+    if (name.startsWith('coldstorage/') || COLD_STORAGE_FLAT_NAME_RE.test(name)) {
+        return normalizeColdStorageStorageKey(name);
+    }
 
 //     if (isInvalidBackupPathSegment(name) || name !== path.basename(name)) {
 //         throw new Error(`Invalid asset backup entry name: ${name}`);
@@ -2552,20 +2576,29 @@ app.post('/hub-proxy/*', hubProxyFunc);
 //     });
 // });
 
-// app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
-//     if (!await checkProxyAuth(req, res)) {
-//         return;
-//     }
-//     const job = proxyStreamJobs.get(req.params.jobId);
-//     if (!job) {
-//         res.send({ success: true });
-//         return;
-//     }
-//     job.abortController.abort();
-//     markJobDone(job);
-//     cleanupJob(job.id);
-//     res.send({ success: true });
-// });
+app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
+    if (!await checkProxyAuth(req, res)) {
+        return;
+    }
+    const job = proxyStreamJobs.get(req.params.jobId);
+    if (!job) {
+        res.send({ success: true });
+        return;
+    }
+    job.abortController.abort();
+    markJobDone(job);
+    cleanupJob(job.id);
+    res.send({ success: true });
+});
+
+// --- Model Job endpoints (durable server-side model-preset relay) ---
+// Recorder pattern: the server makes the provider request, streams the bytes
+// to the client unchanged, and journals the same bytes to disk so a client
+// that disconnects mid-generation can recover the response. All logic lives
+// in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
+const { createModelJobs } = require('./model-jobs.cjs');
+const modelJobs = createModelJobs({ saveDir: savePath, logger });
+modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){
@@ -2611,34 +2644,44 @@ app.post('/hub-proxy/*', hubProxyFunc);
 //     }
 // })
 
-// // NodeOnly: token refresh endpoint (pairs with server-side JWT)
-// app.post('/api/token/refresh', async (req, res) => {
-//     if (!await checkAuth(req, res, false, {allowExpired: true})) return
-//     res.json({ token: createServerJwt() })
-// })
+// NodeOnly: token refresh endpoint (pairs with server-side JWT)
+app.post('/api/token/refresh', async (req, res) => {
+    if (!await checkAuth(req, res, false, {allowExpired: true})) return
+    res.json({ token: createServerJwt() })
+})
+
+// Reload-on-return check: side-effect-free writer-lock state for this session.
+// The client calls it when the tab regains visibility/focus and reloads ONLY
+// on 'stale' — before the user has done anything, so nothing is lost.
+app.get('/api/session/lock-status', async (req, res) => {
+    if (!await checkAuth(req, res)) return
+    const id = req.headers['x-session-id']
+    res.json({ state: sessionLock.peek(typeof id === 'string' ? id : '') })
+})
 
 // ── Session cookie issuance (F-0) ──────────────────────────────────────────
 // Called once after JWT auth succeeds. Issues a long-lived cookie so that
 // <img src="/api/asset/..."> requests can be authenticated without JS.
-// app.post('/api/session', async (req, res) => {
-//     if (!await checkAuth(req, res)) return
-//     const clientSessionId = req.headers['x-session-id']
-//     if (clientSessionId) {
-//         activeSessionId = clientSessionId
-//         console.log('[Session] Active writer session updated')
-//     }
-//     const token = nodeCrypto.randomBytes(32).toString('hex')
-//     const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
-//     sessions.set(token, expiresAt)
-//     // Prune stale sessions (bounded by single-user usage, safe to do inline)
-//     for (const [t, exp] of sessions) {
-//         if (exp < Date.now()) sessions.delete(t)
-//     }
-//     saveSessions()
-//     const maxAge = 7 * 24 * 60 * 60 // seconds
-//     res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
-//     res.json({ ok: true })
-// })
+app.post('/api/session', async (req, res) => {
+    if (!await checkAuth(req, res)) return
+    const clientSessionId = req.headers['x-session-id']
+    if (typeof clientSessionId === 'string') {
+        // Registers the boot; takes the lock only if nobody holds it.
+        sessionLock.register(clientSessionId)
+        console.log('[Session] Session boot registered')
+    }
+    const token = nodeCrypto.randomBytes(32).toString('hex')
+    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
+    sessions.set(token, expiresAt)
+    // Prune stale sessions (bounded by single-user usage, safe to do inline)
+    for (const [t, exp] of sessions) {
+        if (exp < Date.now()) sessions.delete(t)
+    }
+    saveSessions()
+    const maxAge = 7 * 24 * 60 * 60 // seconds
+    res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/`)
+    res.json({ ok: true })
+})
 
 // ── Direct asset serving (F-1) ─────────────────────────────────────────────
 // Serves KV-stored assets as proper HTTP responses with long-term caching.
@@ -2964,47 +3007,122 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 //     }
 // });
 
-// // Done
-// app.get('/api/list', async (req, res, next) => {
-//     if(!await checkAuth(req, res)){
-//         return;
-//     }
-//     try {
-//         const keyPrefix = req.headers['key-prefix'] || '';
-//         let data;
-//         if (keyPrefix === 'inlay/') {
-//             const fileKeys = (await listInlayFiles()).map((entry) => `inlay/${entry.id}`);
-//             data = [...new Set([
-//                 ...fileKeys,
-//                 ...kvList('inlay/'),
-//             ])];
-//         } else {
-//             data = kvList(keyPrefix || undefined);
-//         }
-//         res.send({ success: true, content: data });
-//     } catch (error) {
-//         next(error);
-//     }
-// });
+app.get('/api/list', async (req, res, next) => {
+    if(!await checkAuth(req, res)){
+        return;
+    }
+    try {
+        const keyPrefix = req.headers['key-prefix'] || '';
+        let data;
+        if (keyPrefix === 'inlay/') {
+            const fileKeys = (await listInlayFiles()).map((entry) => `inlay/${entry.id}`);
+            data = [...new Set([
+                ...fileKeys,
+                ...kvList('inlay/'),
+            ])];
+        } else {
+            data = kvList(keyPrefix || undefined);
+        }
+        res.send({ success: true, content: data });
+    } catch (error) {
+        next(error);
+    }
+});
 
-// app.post('/api/write', async (req, res, next) => {
-//     if(!await checkAuth(req, res)){
-//         return;
-//     }
-//     if (!checkActiveSession(req, res)) return;
-//     const filePath = req.headers['file-path'];
-//     const fileContent = req.body;
-//     if (!filePath || !fileContent) {
-//         res.status(400).send({ error:'File path required' });
-//         return;
-//     }
-//     if(!isHex(filePath)){
-//         res.status(400).send({ error:'Invaild Path' });
-//         return;
-//     }
-//     try {
-//         await queueStorageOperation(async () => {
-//             const key = Buffer.from(filePath, 'hex').toString('utf-8');
+// ─── /api/logs — client-side error/warning/info log persistence ───────────────
+const LOGS_POST_MAX_ENTRIES = 1000;
+app.post('/api/logs', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const body = req.body;
+        const entries = Array.isArray(body) ? body : [body];
+        if (entries.length === 0) {
+            return res.send({ success: true, written: 0 });
+        }
+        if (entries.length > LOGS_POST_MAX_ENTRIES) {
+            return res.status(413).send({ error: `too many entries (max ${LOGS_POST_MAX_ENTRIES})` });
+        }
+        const prepared = entries
+            .filter(e => e && typeof e === 'object' && typeof e.message === 'string')
+            .map(e => ({
+                timestamp: typeof e.timestamp === 'number' ? e.timestamp : Date.now(),
+                level: e.level,
+                origin: 'client',
+                message: e.message,
+                description: e.description,
+                source: e.source,
+                count: e.count,
+                platform: e.platform,
+                clientId: e.clientId,
+                userAgent: e.userAgent,
+            }));
+        const written = addLogBatch(prepared);
+        res.send({ success: true, written });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/logs', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const parseCsv = (v) => typeof v === 'string' && v.length ? v.split(',').filter(Boolean) : undefined;
+        const filterArgs = {
+            level: typeof req.query.level === 'string' ? req.query.level : undefined,
+            origin: typeof req.query.origin === 'string' ? req.query.origin : undefined,
+            since: req.query.since ? Number(req.query.since) : undefined,
+            excludeLevels: parseCsv(req.query.exclude_levels),
+            excludeOrigins: parseCsv(req.query.exclude_origins),
+            excludeBackground: req.query.exclude_background === '1',
+        };
+        const rows = queryLogs({
+            ...filterArgs,
+            beforeId: req.query.before_id ? Number(req.query.before_id) : undefined,
+            limit: req.query.limit ? Number(req.query.limit) : undefined,
+        });
+        // total reflects rows matching the same filter — pagination math depends on it.
+        res.send({ success: true, content: rows, total: countLogs(filterArgs) });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.delete('/api/logs', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        clearLogs();
+        res.send({ success: true });
+    } catch (error) {
+        next(error);
+    }
+});
+
+// ─── /api/request-logs — provider request log + token usage statistics ───────
+// Own SQLite file (save/request-logs.db) with its own rotation policy; see
+// server/node/request-logs.cjs. Registered with the same auth the /api/logs
+// endpoints use.
+const requestLogs = createRequestLogs({ saveDir: savePath });
+requestLogs.registerRoutes(app, { auth: checkAuth, activeSession: checkActiveSession });
+
+app.post('/api/write', async (req, res, next) => {
+    if(!await checkAuth(req, res)){
+        return;
+    }
+    if (!checkActiveSession(req, res)) return;
+    const filePath = req.headers['file-path'];
+    const fileContent = req.body;
+    if (!filePath || !fileContent) {
+        res.status(400).send({ error:'File path required' });
+        return;
+    }
+    if(!isHex(filePath)){
+        res.status(400).send({ error:'Invaild Path' });
+        return;
+    }
+    try {
+        await queueStorageOperation(async () => {
+            const key = Buffer.from(filePath, 'hex').toString('utf-8');
 
 //             // ETag conflict detection for database.bin
 //             if (key === 'database/database.bin') {
@@ -3084,20 +3202,23 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 //     }
 // });
 
-// app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
-//     if (!checkActiveSession(req, res)) return;
-//     try {
-//         await queueStorageOperation(async () => {
-//             await flushPendingDb();
-//             res.send({
-//                 success: true,
-//                 etag: dbEtag ?? undefined
-//             });
-//         });
-//     } catch (error) {
-//         next(error);
-//     }
-// });
+// NOT session-locked: flush carries no data — it only asks the server to
+// fsync what it already has. It fires automatically on tab-hide from EVERY
+// device, so gating it on the write lock made a phone going to background
+// steal (or trip over) the lock without any user action.
+app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            res.send({
+                success: true,
+                etag: dbEtag ?? undefined
+            });
+        });
+    } catch (error) {
+        next(error);
+    }
+});
 
 // // ─── Patch sync endpoint ──────────────────────────────────────────────────────
 // app.post('/api/patch', async (req, res, next) => {
@@ -3285,87 +3406,229 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 //     } catch(error){ next(error); }
 // });
 
-// app.post('/api/assets/bulk-write', async (req, res, next) => {
-//     if(!await checkAuth(req, res)){ return; }
-//     if (!checkActiveSession(req, res)) return;
-//     try {
-//         const entries = req.body; // {key: string, value: base64}[]
-//         if(!Array.isArray(entries)){
-//             res.status(400).send({ error: 'Body must be a JSON array of {key, value}' });
-//             return;
-//         }
-//         for(let i = 0; i < entries.length; i += BULK_BATCH){
-//             const batch = entries.slice(i, i + BULK_BATCH);
-//             const writeBatch = sqliteDb.transaction(() => {
-//                 for(const { key, value } of batch){
-//                     kvSet(key, Buffer.from(value, 'base64'));
-//                 }
-//             });
-//             writeBatch();
-//         }
-//         res.json({ success: true, count: entries.length });
-//     } catch(error){ next(error); }
-// });
+app.post('/api/assets/bulk-write', async (req, res, next) => {
+    if(!await checkAuth(req, res)){ return; }
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const entries = req.body; // {key: string, value: base64}[]
+        if(!Array.isArray(entries)){
+            res.status(400).send({ error: 'Body must be a JSON array of {key, value}' });
+            return;
+        }
+        for(let i = 0; i < entries.length; i += BULK_BATCH){
+            const batch = entries.slice(i, i + BULK_BATCH);
+            const writeBatch = sqliteDb.transaction(() => {
+                for(const { key, value } of batch){
+                    kvSet(key, Buffer.from(value, 'base64'));
+                }
+            });
+            writeBatch();
+        }
+        res.json({ success: true, count: entries.length });
+    } catch(error){ next(error); }
+});
 
-// app.get('/api/backup/export', async (req, res, next) => {
-//     if(!await checkAuth(req, res)){ return; }
-//     try {
-//         // Flush any pending patches to ensure export includes latest data
-//         await flushPendingDb();
-//         const inlayFiles = await listInlayFiles();
-//         const inlayEntries = await Promise.all(inlayFiles.map(async (entry) => {
-//             const stat = await fs.stat(entry.filePath);
-//             return {
-//                 kind: 'file',
-//                 sourcePath: entry.filePath,
-//                 backupName: `inlay/${entry.id}.${entry.ext}`,
-//                 sortKey: `inlay/${entry.id}`,
-//                 size: stat.size,
-//             };
-//         }));
-//         const sidecarEntries = await Promise.all(inlayFiles.map(async (entry) => {
-//             const sidecarPath = getInlaySidecarPath(entry.id);
-//             try {
-//                 const stat = await fs.stat(sidecarPath);
-//                 return {
-//                     kind: 'sidecar',
-//                     sourcePath: sidecarPath,
-//                     backupName: `inlay_sidecar/${entry.id}`,
-//                     sortKey: `inlay_sidecar/${entry.id}`,
-//                     size: stat.size,
-//                 };
-//             } catch {
-//                 return null;
-//             }
-//         }));
-//         const namespacedEntries = [
-//             ...kvListWithSizes('assets/').map((entry) => ({
-//                 kind: 'kv',
-//                 key: entry.key,
-//                 backupName: path.basename(entry.key),
-//                 sortKey: entry.key,
-//                 size: entry.size,
-//             })),
-//             ...listColdStorageBackupEntries(),
-//             ...kvListWithSizes('inlay_meta/').map((entry) => ({
-//                 kind: 'kv',
-//                 key: entry.key,
-//                 backupName: entry.key,
-//                 sortKey: entry.key,
-//                 size: entry.size,
-//             })),
-//             ...inlayEntries,
-//             ...sidecarEntries.filter(Boolean),
-//         ].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-//         const dbSize = kvSize('database/database.bin');
-//         const totalBytes = namespacedEntries.reduce((sum, entry) => {
-//             return sum + 8 + Buffer.byteLength(entry.backupName, 'utf-8') + entry.size;
-//         }, 0) + (dbSize ? 8 + Buffer.byteLength('database.risudat', 'utf-8') + dbSize : 0);
+// ── Settings-only export ────────────────────────────────────────────────────
+//
+// Multi-instance setups are a common PocketRisu pattern, and re-entering every
+// setting by hand on each new instance is the pain this removes. A settings-only
+// backup is the full backup minus characters, chats and inlay images: modules,
+// plugins, prompt presets, personas, lorebooks, theme and API keys all travel.
+//
+// Restore stays the ordinary full-replace import — the target is a fresh
+// instance, so there is no merge path involved.
 
-//         res.setHeader('content-type', 'application/octet-stream');
-//         res.setHeader('content-disposition', `attachment; filename="risu-backup-${Date.now()}.bin"`);
-//         res.setHeader('content-length', totalBytes);
-//         res.setHeader('x-risu-backup-assets', namespacedEntries.length);
+/**
+ * Trims a decoded database object down to settings only.
+ *
+ * Chats live inside `characters[].chats`, so dropping characters drops chats
+ * with them. `characterOrder` has to go too, or the restored instance keeps
+ * folders pointing at character ids that no longer exist.
+ */
+function stripToSettingsOnly(dbObj) {
+    return {
+        ...dbObj,
+        characters: [],
+        characterOrder: [],
+    };
+}
+
+/**
+ * Works out what a settings-only export would ship.
+ *
+ * Shared by the export endpoint and the estimate endpoint so the number shown
+ * in the confirm dialog can't drift from the file the user actually gets.
+ *
+ * Module assets are reported separately because they dominate the size for
+ * anyone using asset-pack modules — several GB against a handful of MB for
+ * everything else — and that is the one call worth putting to the user.
+ * Note the marginal cost is computed as (all − withoutModules), so an asset a
+ * module shares with, say, a persona icon is never billed to the module and
+ * never dropped when module assets are excluded.
+ */
+async function buildSettingsOnlyPlan({ includeModuleAssets = true } = {}) {
+    const raw = kvGet('database/database.bin');
+    if (!raw) return null;
+
+    // Plain decodeRisuSave, not decodeDatabaseWithPersistentChatIds: that
+    // variant runs chat-id and cold-storage migrations and can persist. Both
+    // concern data we are about to drop anyway.
+    const trimmed = stripToSettingsOnly(await decodeRisuSave(raw));
+    const dbValue = Buffer.from(encodeRisuSaveLegacy(trimmed, 'compression'));
+
+    const withModules = buildUncleanableSet(trimmed);
+    const withoutModules = buildUncleanableSet(trimmed, { includeModuleAssets: false });
+    const keepNames = includeModuleAssets ? withModules : withoutModules;
+
+    let baseCount = 0, baseBytes = 0, moduleCount = 0, moduleBytes = 0;
+    for (const entry of kvListWithSizes('assets/')) {
+        const name = path.basename(entry.key);
+        if (withoutModules.has(name)) {
+            baseCount++;
+            baseBytes += entry.size;
+        } else if (withModules.has(name)) {
+            moduleCount++;
+            moduleBytes += entry.size;
+        }
+    }
+
+    const modulesWithAssets = (trimmed.modules ?? [])
+        .filter((m) => Array.isArray(m?.assets) && m.assets.length > 0).length;
+
+    return {
+        trimmed,
+        dbValue,
+        keepNames,
+        breakdown: {
+            dbBytes: dbValue.length,
+            baseAssets: { count: baseCount, bytes: baseBytes },
+            moduleAssets: { count: moduleCount, bytes: moduleBytes, moduleCount: modulesWithAssets },
+        },
+    };
+}
+
+// Size breakdown for the settings-only confirm dialog. Kept separate from
+// /api/db/stats because it has to decode and re-encode the DB, which that
+// dashboard poll should not pay for on every load.
+app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    try {
+        await flushPendingDb();
+        const plan = await buildSettingsOnlyPlan({ includeModuleAssets: true });
+        if (!plan) {
+            res.status(500).json({ error: 'database.bin missing' });
+            return;
+        }
+        res.json(plan.breakdown);
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/backup/export', async (req, res, next) => {
+    if(!await checkAuth(req, res)){ return; }
+    try {
+        // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
+        // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
+        // which upstream RisuAI's import treats as a path under assets/ and
+        // fails with ENOENT. The export becomes lossy on inlay images but
+        // imports cleanly into upstream.
+        const target = req.query.target === 'upstream' ? 'upstream' : 'nodeonly';
+        // ?mode=settings drops characters, chats and inlay images — see
+        // buildSettingsOnlyPlan above. &moduleAssets=0 additionally leaves out
+        // asset-pack module images, which is where the bulk usually lives.
+        const settingsOnly = req.query.mode === 'settings';
+        const includeModuleAssets = req.query.moduleAssets !== '0';
+        // Flush any pending patches to ensure export includes latest data
+        await flushPendingDb();
+
+        // Settings-only re-encodes a trimmed DB up front: its byte length is
+        // needed for content-length, and the trimmed object drives the asset
+        // filter below. Safe to hold in memory — with characters gone this is
+        // orders of magnitude smaller than the live blob.
+        let settingsDbValue = null;
+        let settingsAssetNames = null;
+        if (settingsOnly) {
+            const plan = await buildSettingsOnlyPlan({ includeModuleAssets });
+            if (!plan) {
+                res.status(500).json({ error: 'database.bin missing' });
+                return;
+            }
+            settingsDbValue = plan.dbValue;
+            settingsAssetNames = plan.keepNames;
+        }
+
+        // Inlay images only ever attach to chat messages, so a settings-only
+        // export skips those namespaces for the same reason upstream does.
+        const skipInlay = settingsOnly || target === 'upstream';
+        const inlayFiles = skipInlay ? [] : await listInlayFiles();
+        const inlayEntries = await Promise.all(inlayFiles.map(async (entry) => {
+            const stat = await fs.stat(entry.filePath);
+            return {
+                kind: 'file',
+                sourcePath: entry.filePath,
+                backupName: `inlay/${entry.id}.${entry.ext}`,
+                sortKey: `inlay/${entry.id}`,
+                size: stat.size,
+            };
+        }));
+        const sidecarEntries = await Promise.all(inlayFiles.map(async (entry) => {
+            const sidecarPath = getInlaySidecarPath(entry.id);
+            try {
+                const stat = await fs.stat(sidecarPath);
+                return {
+                    kind: 'sidecar',
+                    sourcePath: sidecarPath,
+                    backupName: `inlay_sidecar/${entry.id}`,
+                    sortKey: `inlay_sidecar/${entry.id}`,
+                    size: stat.size,
+                };
+            } catch {
+                return null;
+            }
+        }));
+        const inlayMetaEntries = skipInlay ? [] : kvListWithSizes('inlay_meta/').map((entry) => ({
+            kind: 'kv',
+            key: entry.key,
+            backupName: entry.key,
+            sortKey: entry.key,
+            size: entry.size,
+        }));
+        const namespacedEntries = [
+            ...kvListWithSizes('assets/')
+                // Settings-only keeps just the assets the trimmed DB still
+                // points at — persona icons, theme background, notification
+                // sounds, module assets. Character art falls out here, which is
+                // what actually shrinks the file.
+                .filter((entry) => !settingsAssetNames || settingsAssetNames.has(path.basename(entry.key)))
+                .map((entry) => ({
+                    kind: 'kv',
+                    key: entry.key,
+                    backupName: path.basename(entry.key),
+                    sortKey: entry.key,
+                    size: entry.size,
+                })),
+            // Cold storage holds character payloads only — nothing left to carry
+            // once characters are stripped.
+            ...(settingsOnly ? [] : listColdStorageBackupEntries()),
+            ...inlayMetaEntries,
+            ...inlayEntries,
+            ...sidecarEntries.filter(Boolean),
+        ].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+        const dbSize = settingsOnly ? settingsDbValue.length : kvSize('database/database.bin');
+        const totalBytes = namespacedEntries.reduce((sum, entry) => {
+            return sum + 8 + Buffer.byteLength(entry.backupName, 'utf-8') + entry.size;
+        }, 0) + (dbSize ? 8 + Buffer.byteLength('database.risudat', 'utf-8') + dbSize : 0);
+
+        // Settings-only files get their own name — they are kept around and
+        // reused across instances, so they have to be tellable apart from a full
+        // backup months later.
+        const filenameBase = settingsOnly ? 'risu-settings' : 'risu-backup';
+        const filenameSuffix = settingsOnly ? '' : target === 'upstream' ? '-upstream' : '';
+        res.setHeader('content-type', 'application/octet-stream');
+        res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
+        res.setHeader('content-length', totalBytes);
+        res.setHeader('x-risu-backup-assets', namespacedEntries.length);
 
 //         let closed = false;
 //         res.once('close', () => { closed = true; });
@@ -3400,20 +3663,20 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 //             }
 //         }
 
-//         if (!closed && dbSize) {
-//             const dbValue = kvGet('database/database.bin');
-//             if (dbValue) {
-//                 const ok = res.write(encodeBackupEntry('database.risudat', dbValue));
-//                 if (!ok) {
-//                     await waitForDrain();
-//                 }
-//             }
-//         }
-//         if (!closed) res.end();
-//     } catch (error) {
-//         next(error);
-//     }
-// });
+        if (!closed && dbSize) {
+            const dbValue = settingsOnly ? settingsDbValue : kvGet('database/database.bin');
+            if (dbValue) {
+                const ok = res.write(encodeBackupEntry('database.risudat', dbValue));
+                if (!ok) {
+                    await waitForDrain();
+                }
+            }
+        }
+        if (!closed) res.end();
+    } catch (error) {
+        next(error);
+    }
+});
 
 // // Pre-flight check: auth + size + disk space before client starts uploading
 // app.post('/api/backup/import/prepare', async (req, res, next) => {
@@ -4032,6 +4295,10 @@ function clearExistingData() {
     // stitch in stale cross-user data. Wiping here ensures only payloads
     // that arrived in this import survive.
     kvDelPrefix('remotes/');
+    // Cold-storage rows belong to the previous user's chats. The .bin import path
+    // (importBackupFromSource) already clears these; the save-folder path did not,
+    // leaving orphans that no dashboard or Optimize pass ever reclaims.
+    kvDelPrefix('coldstorage/');
     // Clear remote-block migration marker — newly imported database.bin may
     // contain REMOTE blocks (it usually does, since save-folder imports
     // preserve upstream's split-character format) and we want the migration
@@ -4269,8 +4536,24 @@ function statsBasename(s) {
     return String(s).replace(/\\/g, '/').split('/').pop();
 }
 
-// Mirrors src/ts/globalApi.svelte.ts:getUncleanables — every asset reference reachable from the DB.
-function buildUncleanableSet(dbObj) {
+// Every asset reference reachable from the DB. Mirrors
+// src/ts/globalApi.svelte.ts:getUncleanables, plus the settings-level image-gen
+// references that walker misses (NAIImgConfig, wavespeedImage).
+//
+// Two consumers: dashboard orphan stats, and picking which assets a
+// settings-only backup carries. A miss here silently drops an asset from the
+// seed backup, so err toward including a field.
+//
+// Deliberately absent: botPresets[].image and modules[].backgroundEmbedding.
+// The former is an inline data URI (canvas.toDataURL), the latter is HTML —
+// neither is a stored asset, so both ride along inside database.bin.
+//
+// `includeModuleAssets: false` omits modules[].assets (and the same array on a
+// persona's embedded module). Asset-pack modules routinely carry thousands of
+// images — several GB is normal — so a settings-only export offers to leave
+// them behind. Module *icons* are not gated: they are tiny and part of the
+// module's identity in the list UI.
+function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
     const set = new Set();
     const add = (v) => {
         const bn = statsBasename(v);
@@ -4279,6 +4562,15 @@ function buildUncleanableSet(dbObj) {
     if (!dbObj) return set;
     add(dbObj.customBackground);
     add(dbObj.userIcon);
+    // Notification sounds. Bundled-preset values (e.g. "bell") are not asset
+    // paths and just add a basename that matches no stored asset.
+    add(dbObj.messageSound);
+    add(dbObj.translateSound);
+    if (Array.isArray(dbObj.customSounds)) for (const s of dbObj.customSounds) add(s?.path);
+    // Image-gen reference images hang off settings, not off a character.
+    add(dbObj.NAIImgConfig?.character_image);
+    add(dbObj.NAIImgConfig?.image);
+    add(dbObj.wavespeedImage?.reference_image);
     if (Array.isArray(dbObj.characters)) {
         for (const cha of dbObj.characters) {
             if (!cha) continue;
@@ -4290,9 +4582,19 @@ function buildUncleanableSet(dbObj) {
         }
     }
     if (Array.isArray(dbObj.modules)) {
-        for (const m of dbObj.modules) if (Array.isArray(m?.assets)) for (const a of m.assets) add(a?.[1]);
+        for (const m of dbObj.modules) {
+            if (includeModuleAssets && Array.isArray(m?.assets)) for (const a of m.assets) add(a?.[1]);
+            add(m?.icon);
+        }
     }
-    if (Array.isArray(dbObj.personas)) for (const p of dbObj.personas) add(p?.icon);
+    if (Array.isArray(dbObj.personas)) {
+        for (const p of dbObj.personas) {
+            add(p?.icon);
+            const embedded = p?.embeddedModule;
+            if (includeModuleAssets && Array.isArray(embedded?.assets)) for (const a of embedded.assets) add(a?.[1]);
+            add(embedded?.icon);
+        }
+    }
     if (Array.isArray(dbObj.characterOrder)) {
         for (const item of dbObj.characterOrder) {
             if (item && typeof item === 'object' && 'imgFile' in item) add(item.imgFile);
