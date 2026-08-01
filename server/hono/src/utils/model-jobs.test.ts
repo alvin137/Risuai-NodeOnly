@@ -4,7 +4,7 @@ import express from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import pkg from './model-jobs.cjs'
+import pkg from './model-jobs.js'
 
 const { createModelJobs } = pkg as {
     createModelJobs: (opts: { saveDir: string; logger?: unknown }) => any
