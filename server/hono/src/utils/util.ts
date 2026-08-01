@@ -1,9 +1,10 @@
 import type { Context } from "hono";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises"
 import { decode, Unpackr, Packr } from "msgpackr";
 import path from "node:path";
+import { type Database as RisuDatabase } from "../types/database.types"
 
 export const magicHeader = new Uint8Array([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7]);
 export const magicCompressedHeader = new Uint8Array([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 8]);
@@ -59,6 +60,26 @@ const unpackr = new Unpackr({
     useRecords: false
 });
 
+/**
+ * Ensure every bot preset in a decoded database has a stable string id.
+ * Mirrors the client-side setDatabase() migration so that any code path
+ * which decodes a .bin and uses the result directly (without going through
+ * the client's setDatabase) still sees id-populated presets. Idempotent.
+ * @param {*} db - decoded database object (may be partial/legacy)
+ * @returns {*} the same db, mutated in place
+ */
+function ensureBotPresetIds(db: Record<string, unknown>) {
+    if (db && Array.isArray(db.botPresets)) {
+        for (const preset of db.botPresets) {
+            if (preset && !preset.id) {
+                preset.id = randomUUID();
+            }
+        }
+    }
+    return db;
+}
+
+
 // Save type enums (must match client-side RisuSaveType)
 const RisuSaveType = {
     CONFIG: 0,
@@ -76,7 +97,9 @@ const RisuSaveType = {
 };
 
 // Preset template for bot presets — must match client-side presetTemplate in database.svelte.ts
+// `id` is filled in by createBotPresetTemplate() so each preset gets a fresh UUID.
 const presetTemplate = {
+    id: '',
     name: "New Preset",
     apiType: "gemini-3-flash-preview",
     openAIKey: "",
@@ -367,9 +390,13 @@ class RisuSaveDecoder {
         }
         // Fix botpreset bugs
         if (!Array.isArray(db.botPresets) || db.botPresets.length === 0) {
-            db.botPresets = [presetTemplate];
+            db.botPresets = [{ ...presetTemplate, id: randomUUID() }];
             db.botPresetsId = 0;
         }
+        // Outer decodeRisuSave also normalizes ids across every decode path
+        // (raw/compressed/stream/risusave) — calling it here too keeps the
+        // invariant locally true even if a caller constructs a decoder by hand.
+        ensureBotPresetIds(db);
 
         return db;
     }
@@ -385,6 +412,14 @@ class RisuSaveDecoder {
  * @returns {Promise<Object>} - The decoded database
  */
 export async function decodeRisuSave(data: Uint8Array, options = {}) {
+    // Decode through the internal implementation, then normalize botPreset ids
+    // exactly once at the boundary so every header type (raw/compressed/stream/
+    // risusave) and the catch-fallback paths all guarantee id-populated presets.
+    const result = await _decodeRisuSaveInternal(data, options);
+    return ensureBotPresetIds(result);
+}
+
+async function _decodeRisuSaveInternal(data: Uint8Array, options = {}) {
     try {
         const header = checkHeader(data);
         switch (header) {

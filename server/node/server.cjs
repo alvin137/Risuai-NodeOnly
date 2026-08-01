@@ -76,161 +76,161 @@ let dbEtag = null;
 
 // const DB_HEX_KEY = Buffer.from('database/database.bin', 'utf-8').toString('hex');
 
-// ─── Persist failure tracking (Stage 1 visibility) ───────────────────────────
-// Debounced persist runs in setTimeout, so failures cannot be returned in the
-// triggering response. Record the latest failure here and surface it on the
-// next /api/patch response. Cleared on next successful persist.
-let lastPersistFailure = null;
+// // ─── Persist failure tracking (Stage 1 visibility) ───────────────────────────
+// // Debounced persist runs in setTimeout, so failures cannot be returned in the
+// // triggering response. Record the latest failure here and surface it on the
+// // next /api/patch response. Cleared on next successful persist.
+// let lastPersistFailure = null;
 
-function recordPersistFailure(error, source) {
-    const message = String(error?.message || error || 'unknown error');
-    const attemptedSize = typeof error?.attemptedSize === 'number' ? error.attemptedSize : null;
-    // Preserve timestamp when the failure is identical to the last one — every
-    // debounce cycle re-records the same failure, and clients dedupe by ts.
-    // Without this guard a fresh ts every 5s would re-fire the toast.
-    if (lastPersistFailure
-        && lastPersistFailure.source === source
-        && lastPersistFailure.message === message
-        && lastPersistFailure.attemptedSize === attemptedSize) {
-        return;
-    }
-    lastPersistFailure = {
-        timestamp: Date.now(),
-        message,
-        attemptedSize,
-        source,
-    };
-}
+// function recordPersistFailure(error, source) {
+//     const message = String(error?.message || error || 'unknown error');
+//     const attemptedSize = typeof error?.attemptedSize === 'number' ? error.attemptedSize : null;
+//     // Preserve timestamp when the failure is identical to the last one — every
+//     // debounce cycle re-records the same failure, and clients dedupe by ts.
+//     // Without this guard a fresh ts every 5s would re-fire the toast.
+//     if (lastPersistFailure
+//         && lastPersistFailure.source === source
+//         && lastPersistFailure.message === message
+//         && lastPersistFailure.attemptedSize === attemptedSize) {
+//         return;
+//     }
+//     lastPersistFailure = {
+//         timestamp: Date.now(),
+//         message,
+//         attemptedSize,
+//         source,
+//     };
+// }
 
-function clearPersistFailure() {
-    lastPersistFailure = null;
-}
+// function clearPersistFailure() {
+//     lastPersistFailure = null;
+// }
 
-function currentPersistWarning() {
-    return lastPersistFailure;
-}
+// function currentPersistWarning() {
+//     return lastPersistFailure;
+// }
 
-// ─── Server-side database backup (DB-only snapshots) ────────────────────────
-//
-// Snapshots live as `database/dbbackup-{ts}.bin` keys inside the kv table.
-// They're created on every successful persist (with a cooldown) and rotated
-// to fit user-configured count/size limits — see SNAPSHOT_LIMIT_* below.
-const SNAPSHOT_LIMIT_COUNT_KEY = 'config/snapshot-max-count';
-const SNAPSHOT_LIMIT_BYTES_KEY = 'config/snapshot-max-bytes';
-const SNAPSHOT_LIMIT_DEFAULT_COUNT = 20;
-const SNAPSHOT_LIMIT_DEFAULT_BYTES = 500 * 1024 * 1024; // 500 MB
-// Safety bounds to keep a stray PUT from making the system unusable.
-const SNAPSHOT_LIMIT_MIN_COUNT = 1;
-const SNAPSHOT_LIMIT_MAX_COUNT = 100;
-const SNAPSHOT_LIMIT_MIN_BYTES = 10 * 1024 * 1024;        // 10 MB
-const SNAPSHOT_LIMIT_MAX_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
-const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
-    ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
-    : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
-let lastBackupTime = null;
+// // ─── Server-side database backup (DB-only snapshots) ────────────────────────
+// //
+// // Snapshots live as `database/dbbackup-{ts}.bin` keys inside the kv table.
+// // They're created on every successful persist (with a cooldown) and rotated
+// // to fit user-configured count/size limits — see SNAPSHOT_LIMIT_* below.
+// const SNAPSHOT_LIMIT_COUNT_KEY = 'config/snapshot-max-count';
+// const SNAPSHOT_LIMIT_BYTES_KEY = 'config/snapshot-max-bytes';
+// const SNAPSHOT_LIMIT_DEFAULT_COUNT = 20;
+// const SNAPSHOT_LIMIT_DEFAULT_BYTES = 500 * 1024 * 1024; // 500 MB
+// // Safety bounds to keep a stray PUT from making the system unusable.
+// const SNAPSHOT_LIMIT_MIN_COUNT = 1;
+// const SNAPSHOT_LIMIT_MAX_COUNT = 100;
+// const SNAPSHOT_LIMIT_MIN_BYTES = 10 * 1024 * 1024;        // 10 MB
+// const SNAPSHOT_LIMIT_MAX_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
+// const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
+//     ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
+//     : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
+// let lastBackupTime = null;
 
-function readSnapshotConfigInt(key, fallback, min, max) {
-    try {
-        const raw = kvGet(key);
-        if (!raw) return fallback;
-        const n = parseInt(Buffer.from(raw).toString('utf-8').trim(), 10);
-        if (!Number.isFinite(n)) return fallback;
-        return Math.min(max, Math.max(min, n));
-    } catch { return fallback; }
-}
+// function readSnapshotConfigInt(key, fallback, min, max) {
+//     try {
+//         const raw = kvGet(key);
+//         if (!raw) return fallback;
+//         const n = parseInt(Buffer.from(raw).toString('utf-8').trim(), 10);
+//         if (!Number.isFinite(n)) return fallback;
+//         return Math.min(max, Math.max(min, n));
+//     } catch { return fallback; }
+// }
 
-function getSnapshotLimits() {
-    return {
-        maxCount: readSnapshotConfigInt(
-            SNAPSHOT_LIMIT_COUNT_KEY, SNAPSHOT_LIMIT_DEFAULT_COUNT,
-            SNAPSHOT_LIMIT_MIN_COUNT, SNAPSHOT_LIMIT_MAX_COUNT,
-        ),
-        maxBytes: readSnapshotConfigInt(
-            SNAPSHOT_LIMIT_BYTES_KEY, SNAPSHOT_LIMIT_DEFAULT_BYTES,
-            SNAPSHOT_LIMIT_MIN_BYTES, SNAPSHOT_LIMIT_MAX_BYTES,
-        ),
-    };
-}
+// function getSnapshotLimits() {
+//     return {
+//         maxCount: readSnapshotConfigInt(
+//             SNAPSHOT_LIMIT_COUNT_KEY, SNAPSHOT_LIMIT_DEFAULT_COUNT,
+//             SNAPSHOT_LIMIT_MIN_COUNT, SNAPSHOT_LIMIT_MAX_COUNT,
+//         ),
+//         maxBytes: readSnapshotConfigInt(
+//             SNAPSHOT_LIMIT_BYTES_KEY, SNAPSHOT_LIMIT_DEFAULT_BYTES,
+//             SNAPSHOT_LIMIT_MIN_BYTES, SNAPSHOT_LIMIT_MAX_BYTES,
+//         ),
+//     };
+// }
 
-// Walk newest → oldest; keep within both limits, delete the rest. The most
-// recent snapshot is always kept (even if it alone exceeds the byte limit) so
-// we never end up with zero backups after a config change.
-function trimSnapshotsToLimits() {
-    const { maxCount, maxBytes } = getSnapshotLimits();
-    // Size each snapshot by its marginal disk cost (chunks not shared with the
-    // live blob), not its logical size — chunked snapshots share chunks, so a
-    // logical measure would over-trim ones that cost almost nothing on disk.
-    const entries = kvList(DB_BACKUP_PREFIX)
-        .map((key) => {
-            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
-            return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
-        })
-        .sort((a, b) => b.ts - a.ts);
+// // Walk newest → oldest; keep within both limits, delete the rest. The most
+// // recent snapshot is always kept (even if it alone exceeds the byte limit) so
+// // we never end up with zero backups after a config change.
+// function trimSnapshotsToLimits() {
+//     const { maxCount, maxBytes } = getSnapshotLimits();
+//     // Size each snapshot by its marginal disk cost (chunks not shared with the
+//     // live blob), not its logical size — chunked snapshots share chunks, so a
+//     // logical measure would over-trim ones that cost almost nothing on disk.
+//     const entries = kvList(DB_BACKUP_PREFIX)
+//         .map((key) => {
+//             const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+//             return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+//         })
+//         .sort((a, b) => b.ts - a.ts);
 
-    let runningBytes = 0;
-    const toDelete = [];
-    for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        const isFirst = i === 0;
-        const fitsByCount = i < maxCount;
-        const fitsByBytes = runningBytes + e.size <= maxBytes;
-        if (isFirst || (fitsByCount && fitsByBytes)) {
-            runningBytes += e.size;
-        } else {
-            toDelete.push(e.key);
-        }
-    }
-    for (const key of toDelete) kvDel(key);
-    return { kept: entries.length - toDelete.length, removed: toDelete.length };
-}
+//     let runningBytes = 0;
+//     const toDelete = [];
+//     for (let i = 0; i < entries.length; i++) {
+//         const e = entries[i];
+//         const isFirst = i === 0;
+//         const fitsByCount = i < maxCount;
+//         const fitsByBytes = runningBytes + e.size <= maxBytes;
+//         if (isFirst || (fitsByCount && fitsByBytes)) {
+//             runningBytes += e.size;
+//         } else {
+//             toDelete.push(e.key);
+//         }
+//     }
+//     for (const key of toDelete) kvDel(key);
+//     return { kept: entries.length - toDelete.length, removed: toDelete.length };
+// }
 
-// Current snapshot count + two totals:
-//   bytes        — marginal disk cost (snapshotFootprint), the SAME measure the
-//                  byte limit/trim uses, so the limit gauge matches what trimming
-//                  sees. kvListWithSizes would report a chunked snapshot's marker.
-//   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
-//                  the snapshots would cost WITHOUT dedup. Drives the "saved by
-//                  deduplication" figure; never used for trimming.
-function snapshotUsage() {
-    const keys = kvList(DB_BACKUP_PREFIX);
-    let bytes = 0, logicalBytes = 0;
-    for (const k of keys) {
-        bytes += snapshotFootprint(k);
-        logicalBytes += (kvSize(k) || 0);
-    }
-    return { count: keys.length, bytes, logicalBytes };
-}
+// // Current snapshot count + two totals:
+// //   bytes        — marginal disk cost (snapshotFootprint), the SAME measure the
+// //                  byte limit/trim uses, so the limit gauge matches what trimming
+// //                  sees. kvListWithSizes would report a chunked snapshot's marker.
+// //   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
+// //                  the snapshots would cost WITHOUT dedup. Drives the "saved by
+// //                  deduplication" figure; never used for trimming.
+// function snapshotUsage() {
+//     const keys = kvList(DB_BACKUP_PREFIX);
+//     let bytes = 0, logicalBytes = 0;
+//     for (const k of keys) {
+//         bytes += snapshotFootprint(k);
+//         logicalBytes += (kvSize(k) || 0);
+//     }
+//     return { count: keys.length, bytes, logicalBytes };
+// }
 
-function createBackupAndRotate() {
-    const now = Date.now();
-    if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
-        return;
-    }
-    lastBackupTime = now;
+// function createBackupAndRotate() {
+//     const now = Date.now();
+//     if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
+//         return;
+//     }
+//     lastBackupTime = now;
 
-    const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
-    kvCopyValue('database/database.bin', backupKey);
-    trimSnapshotsToLimits();
-}
+//     const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
+//     kvCopyValue('database/database.bin', backupKey);
+//     trimSnapshotsToLimits();
+// }
 
-async function flushPendingDb() {
-    if (saveTimers[DB_HEX_KEY]) {
-        clearTimeout(saveTimers[DB_HEX_KEY]);
-        delete saveTimers[DB_HEX_KEY];
-        if (dbCache[DB_HEX_KEY]) {
-            await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-        } else if (fullChatStore && fullChatStore.size > 0) {
-            // No stripped cache but chat store has data — merge and persist directly
-            const raw = kvGet('database/database.bin');
-            if (raw) {
-                const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
-                kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
-            }
-        }
-        createBackupAndRotate();
-    }
-}
+// async function flushPendingDb() {
+//     if (saveTimers[DB_HEX_KEY]) {
+//         clearTimeout(saveTimers[DB_HEX_KEY]);
+//         delete saveTimers[DB_HEX_KEY];
+//         if (dbCache[DB_HEX_KEY]) {
+//             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+//         } else if (fullChatStore && fullChatStore.size > 0) {
+//             // No stripped cache but chat store has data — merge and persist directly
+//             const raw = kvGet('database/database.bin');
+//             if (raw) {
+//                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
+//                 const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
+//                 kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
+//             }
+//         }
+//         createBackupAndRotate();
+//     }
+// }
 
 // function invalidateDbCache() {
 //     delete dbCache[DB_HEX_KEY];

@@ -3,7 +3,7 @@ import { readFile, stat, access, readdir, mkdir, statfs, writeFile, unlink} from
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import sharp from "sharp";
 import { decodeRisuSave, encodeRisuSaveLegacy, hasRemoteBlocks, normalizeJSON, savePath } from "./util"
-import { kvCopyValue, kvDel, kvGet, kvList, kvListWithSizes, kvSet, kvSize, db as sqliteDb } from "./db";
+import { kvCopyValue, kvDel, kvGet, kvList, kvListWithSizes, kvSet, kvSize, snapshotFootprint, db as sqliteDb } from "./db";
 import { randomUUID } from "node:crypto";
 import type { character, Chat, Database } from "../types/database.types";
 
@@ -333,7 +333,9 @@ export function queueStorageOperation(operation: () => Promise<any>) {
 
 // ─── Server-side database backup ─────────────────────────────────────────────
 const BACKUP_BUDGET_BYTES = 500 * 1024 * 1024; // 500 MB
-const BACKUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
+    ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
+    : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
 let lastBackupTime: number | null = null;
 
 export function createBackupAndRotate() {
@@ -345,7 +347,6 @@ export function createBackupAndRotate() {
 
     const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
     kvCopyValue('database/database.bin', backupKey);
-
     trimSnapshotsToLimits();
 }
 
@@ -1230,10 +1231,13 @@ export function getSnapshotLimits() {
 // we never end up with zero backups after a config change.
 export function trimSnapshotsToLimits() {
     const { maxCount, maxBytes } = getSnapshotLimits();
-    const entries = kvListWithSizes(DB_BACKUP_PREFIX)
-        .map((it) => {
-            const tsRaw = parseInt(it.key.slice(DB_BACKUP_PREFIX.length, -4), 10);
-            return { key: it.key, size: it.size, ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+    // Size each snapshot by its marginal disk cost (chunks not shared with the
+    // live blob), not its logical size — chunked snapshots share chunks, so a
+    // logical measure would over-trim ones that cost almost nothing on disk.
+    const entries = kvList(DB_BACKUP_PREFIX)
+        .map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+            return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
         })
         .sort((a, b) => b.ts - a.ts);
 
@@ -1253,6 +1257,23 @@ export function trimSnapshotsToLimits() {
     }
     for (const key of toDelete) kvDel(key);
     return { kept: entries.length - toDelete.length, removed: toDelete.length };
+}
+
+// Current snapshot count + two totals:
+//   bytes        — marginal disk cost (snapshotFootprint), the SAME measure the
+//                  byte limit/trim uses, so the limit gauge matches what trimming
+//                  sees. kvListWithSizes would report a chunked snapshot's marker.
+//   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
+//                  the snapshots would cost WITHOUT dedup. Drives the "saved by
+//                  deduplication" figure; never used for trimming.
+export function snapshotUsage() {
+    const keys = kvList(DB_BACKUP_PREFIX);
+    let bytes = 0, logicalBytes = 0;
+    for (const k of keys) {
+        bytes += snapshotFootprint(k);
+        logicalBytes += (kvSize(k) || 0);
+    }
+    return { count: keys.length, bytes, logicalBytes };
 }
 
 // ─── Remote-block migration ─────────────────────────────────────────────────

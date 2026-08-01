@@ -19,6 +19,7 @@ import { backupApp } from './api/backup.js'
 import { dbApp } from './api/db.js'
 import { jwtSecret } from '../utils/util.js'
 import { loginApp } from './api/login.js'
+import { modelPresetApp } from './api/model_preset.js'
 
 const app = new Hono();
 
@@ -86,6 +87,7 @@ api.route("/migrate", migrateApp);
 api.route("/backup", backupApp);
 api.route("/tunnel", tunnelApp);
 api.route("/db", dbApp);
+api.route("/model-preset", modelPresetApp);
 api.route("/", loginApp);
 app.route('/api', api);
 app.route("/", proxyApp);

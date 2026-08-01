@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import path from "node:path";
-import { listInlayFiles, getInlaySidecarPath, dbCache, DB_HEX_KEY, ensureChatStore, fullChatStore, queueStorageOperation, flushPendingDb, invalidateDbCache, initChatStore, computeBufferEtag, getDbetag, SNAPSHOT_LIMIT_COUNT_KEY, SNAPSHOT_LIMIT_BYTES_KEY, SNAPSHOT_LIMIT_MIN_COUNT, SNAPSHOT_LIMIT_MIN_BYTES, SNAPSHOT_LIMIT_MAX_BYTES, SNAPSHOT_LIMIT_MAX_COUNT, trimSnapshotsToLimits, setDbetag, getSnapshotLimits, SNAPSHOT_LIMIT_DEFAULT_COUNT, SNAPSHOT_LIMIT_DEFAULT_BYTES, REMOTE_MIGRATION_MARKER_KEY, decodeDatabaseWithPersistentChatIds } from "../../utils/asset.util";
-import { kvSize, kvListWithSizes, kvList, kvGet, checkpointWal, kvSet, kvDel, kvCopyValue, db as sqliteDb } from "../../utils/db";
+import { listInlayFiles, getInlaySidecarPath, dbCache, DB_HEX_KEY, ensureChatStore, fullChatStore, queueStorageOperation, flushPendingDb, invalidateDbCache, initChatStore, computeBufferEtag, getDbetag, SNAPSHOT_LIMIT_COUNT_KEY, SNAPSHOT_LIMIT_BYTES_KEY, SNAPSHOT_LIMIT_MIN_COUNT, SNAPSHOT_LIMIT_MIN_BYTES, SNAPSHOT_LIMIT_MAX_BYTES, SNAPSHOT_LIMIT_MAX_COUNT, trimSnapshotsToLimits, setDbetag, getSnapshotLimits, SNAPSHOT_LIMIT_DEFAULT_COUNT, SNAPSHOT_LIMIT_DEFAULT_BYTES, REMOTE_MIGRATION_MARKER_KEY, decodeDatabaseWithPersistentChatIds, snapshotUsage } from "../../utils/asset.util";
+import { kvSize, kvListWithSizes, kvList, kvGet, checkpointWal, kvSet, kvDel, kvCopyValue, db as sqliteDb, isDbBlobChunked, reclaimableChunkBytes, gcChunks } from "../../utils/db";
 import { decodeRisuSave } from "../../utils/util";
 import { checkAuth } from "../api";
 import fs from "node:fs/promises";
@@ -13,11 +13,9 @@ export const dbApp = new Hono();
 
 // ── Storage dashboard endpoints ──────────────────────────────────────────────
 
-const DB_BLOB_KEY = 'database/database.bin';
+export const DB_BLOB_KEY = 'database/database.bin';
 const DB_BACKUP_PREFIX = 'database/dbbackup-';
 const ASSET_PREFIXES = ['assets/', 'remotes/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/'];
-// Slightly above 2GB BLOB ceiling — better-sqlite3 throws RangeError near INT_MAX.
-const BLOB_INT_MAX = 2 * 1024 * 1024 * 1024 - 1;
 
 function statsBasename(s) {
     if (!s) return '';
@@ -146,6 +144,15 @@ dbApp.get('/stats', async (c, next) => {
 
         const dbBlobSize = kvSize(DB_BLOB_KEY) || 0;
 
+        // Physical storage of the chunked DB blob (and all snapshots, which share
+        // chunks). This is where the blob bytes actually live post-chunking — kv
+        // holds only a tiny marker, so the chart must count this table separately.
+        const chunkStat = sqliteDb.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(data)), 0) AS b FROM chunks').get();
+        // Bytes the next gc() would reclaim (true orphans + chunks pinned only by
+        // stale/raw-overwritten manifests) — drives the Optimize button.
+        const orphanChunkBytes = reclaimableChunkBytes();
+        const liveChunked = isDbBlobChunked();
+
         // Prefix breakdown — split database/ into the live blob vs rotated backups.
         const prefixes = {};
         prefixes[DB_BLOB_KEY] = { totalSize: dbBlobSize, count: dbBlobSize > 0 ? 1 : 0 };
@@ -224,7 +231,7 @@ dbApp.get('/stats', async (c, next) => {
             disk,
             backupDisk,
             sqlite: { pageSize, pageCount, freelistCount, reclaimable, journalMode, autoVacuum },
-            blob: { dbSize: dbBlobSize, intMax: BLOB_INT_MAX },
+            chunks: { count: chunkStat.c, bytes: chunkStat.b, orphanBytes: orphanChunkBytes, liveChunked }, 
             prefixes,
             kvRows,
             kvTotalBytes,
@@ -407,6 +414,13 @@ dbApp.post('/optimize', async (c, next) => {
         const result = await queueStorageOperation(async () => {
             await flushPendingDb();
             const t0 = Date.now();
+            // Reclaim chunks orphaned by edits/snapshot rotation before VACUUM, so
+            // their pages get compacted in the same pass. Serialized with saves by
+            // the surrounding queueStorageOperation.
+            let gcDeleted = 0;
+            try { gcDeleted = gcChunks(); } catch (e) { 
+                console.warn('[Optimize] chunk gc failed:', e?.message || e);
+             }
             try { checkpointWal('TRUNCATE'); } catch (e) { console.warn('[Optimize] checkpoint failed:', e?.message || e); }
             sqliteDb.exec('VACUUM');
             // VACUUM streams the whole DB through the WAL; without this checkpoint the
@@ -420,6 +434,7 @@ dbApp.post('/optimize', async (c, next) => {
                 preDbSize,
                 postDbSize,
                 reclaimed: Math.max(0, preDbSize - postDbSize),
+                chunksReclaimed: gcDeleted,
             };
         });
         return c.json(result);
@@ -431,13 +446,13 @@ dbApp.post('/optimize', async (c, next) => {
 dbApp.get('/snapshots/limits', async (c, next) => {
     try {
         const { maxCount, maxBytes } = getSnapshotLimits();
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const currentBytes = items.reduce((s, it) => s + it.size, 0);
+        const usage = snapshotUsage();
         return c.json({
             maxCount,
             maxBytes,
-            currentCount: items.length,
-            currentBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
             bounds: {
                 minCount: SNAPSHOT_LIMIT_MIN_COUNT,
                 maxCount: SNAPSHOT_LIMIT_MAX_COUNT,
@@ -468,12 +483,12 @@ dbApp.put('/snapshots/limits', async (c, next) => {
         kvSet(SNAPSHOT_LIMIT_COUNT_KEY, Buffer.from(String(maxCount), 'utf-8'));
         kvSet(SNAPSHOT_LIMIT_BYTES_KEY, Buffer.from(String(maxBytes), 'utf-8'));
         const trim = trimSnapshotsToLimits();
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const currentBytes = items.reduce((s, it) => s + it.size, 0);
+        const usage = snapshotUsage();
         return c.json({
             maxCount, maxBytes,
-            currentCount: items.length,
-            currentBytes,
+            currentCount: usage.count,
+            currentBytes: usage.bytes,
+            logicalBytes: usage.logicalBytes,
             removed: trim.removed,
         });
     } catch (err) { next(err); }
@@ -481,11 +496,16 @@ dbApp.put('/snapshots/limits', async (c, next) => {
 
 dbApp.get('/snapshots', async (c, next) => {
     try {
-        const items = kvListWithSizes(DB_BACKUP_PREFIX);
-        const out = items.map((it) => {
-            const tsRaw = parseInt(it.key.slice(DB_BACKUP_PREFIX.length, -4), 10);
+        const out = kvList(DB_BACKUP_PREFIX).map((key) => {
+            const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
             const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
-            return { key: it.key, size: it.size, timestamp: ts };
+            // Logical size — the full data this snapshot represents (the whole DB),
+            // not its marginal on-disk cost. Users expect "this backup = my 53 MB
+            // DB"; the dedup win is shown once, as the section's savings figure.
+            // (kvSize reassembles via the manifest; the marker's 13 bytes are not
+            // what a user wants to see for a full backup.) Trimming still sizes by
+            // snapshotFootprint in db.cjs, so this display change can't over-trim.
+            return { key, size: kvSize(key) || 0, timestamp: ts };
         }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
         return c.json({ snapshots: out });
     } catch (err) { next(err); }

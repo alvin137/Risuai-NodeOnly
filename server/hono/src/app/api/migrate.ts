@@ -3,9 +3,10 @@ import path from "node:path";
 import { savePath, hexRegex } from "../../utils/util";
 import { readdirSync, unlinkSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { checkAuth } from "../api";
-import { kvDelPrefix, clearEntities, db as sqliteDb, kvDel } from "../../utils/db";
+import { kvDelPrefix, clearEntities, db as sqliteDb, kvDel, kvSet } from "../../utils/db";
 import { flushPendingDb, createBackupAndRotate, invalidateDbCache, REMOTE_MIGRATION_MARKER_KEY } from "../../utils/asset.util";
 import { checkActiveSession } from "../session";
+import { DB_BLOB_KEY } from "./db";
 
 export const migrateApp = new Hono();
 
@@ -45,6 +46,8 @@ function clearExistingData() {
     kvDelPrefix('inlay_thumb/');
     kvDelPrefix('inlay_meta/');
     kvDelPrefix('inlay_info/');
+    // Composer drafts aren't part of a save folder; clear stale ones on import.
+    kvDelPrefix('drafts/');
     // Drop the previous user's remote payloads. The new save folder usually
     // brings its own remotes/<id>.local.bin files (INSERT OR REPLACE), but if
     // the imported character ids reuse names from the prior user without
@@ -79,6 +82,9 @@ async function importHexFilesFromDir(dirPath: string) {
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
             const value = readFileSync(path.join(dirPath, hexFile));
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
             insert.run(key, value, now);
         }
     });
@@ -105,6 +111,9 @@ async function importHexEntries(entries: { key: string, value: Buffer}[]) {
     const run = sqliteDb.transaction(() => {
         clearExistingData();
         for (const { key, value } of entries) {
+            // Chunk the DB blob so an oversized database.bin imports instead of
+            // failing the BLOB bind limit; other keys keep the bulk fast path.
+            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
             insert.run(key, value, now);
         }
     });

@@ -516,6 +516,10 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
         head.delete('clear-site-data');
         head.delete('Cache-Control');
         head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
         const headObj: Record<string, string> = {};
         for (let [k, v] of head) {
             headObj[k] = v;
@@ -584,6 +588,10 @@ const reverseProxyFunc_get = async (c: Context, next: Next) => {
         head.delete('clear-site-data');
         head.delete('Cache-Control');
         head.delete('Content-Encoding');
+        // Node's fetch already decompressed the body, so the upstream
+        // (compressed) Content-Length no longer matches and would truncate the
+        // response. Drop it and let the body stream out chunked.
+        head.delete('Content-Length');
         return new Response(originalBody, {
             status: originalResponse.status,
             headers: head
@@ -788,6 +796,8 @@ proxyApp.post('/proxy', reverseProxyFunc);
 proxyApp.post('/proxy2', reverseProxyFunc);
 proxyApp.put('/proxy', reverseProxyFunc);
 proxyApp.put('/proxy2', reverseProxyFunc);
+proxyApp.patch('/proxy', reverseProxyFunc);
+proxyApp.patch('/proxy2', reverseProxyFunc);
 proxyApp.delete('/proxy', reverseProxyFunc);
 proxyApp.delete('/proxy2', reverseProxyFunc);
 proxyApp.post('/hub-proxy/*', hubProxyFunc);
