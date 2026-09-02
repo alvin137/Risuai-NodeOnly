@@ -140,4 +140,14 @@ describe('session-lock', () => {
         expect(lock.activeId()).toBe('phone')
         expect(lock.peek('')).toBe('active')            // sessionless clients never reload
     })
+
+    it('peek reports unknown, not stale, for an unregistered session', () => {
+        const { lock } = makeLock()
+        lock.register('pc')
+        expect(lock.checkWrite('pc').ok).toBe(true)
+        expect(lock.checkWrite('phone', true).ok).toBe(false)
+        expect(lock.peek('phone')).toBe('unknown')
+        lock.register('phone')
+        expect(lock.peek('phone')).toBe('fresh')
+    })
 })

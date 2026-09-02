@@ -98,12 +98,16 @@ function createSessionLock(opts: SessionLockOptions = {}) {
   // AFTER this one booted, so this one's in-memory copy is outdated.
   // 'fresh' needs nothing — the copy includes every accepted write, and the
   // next user action simply takes the lock over.
+  // An id with no recorded boot is 'unknown', NOT 'stale': registration can
+  // fail independently on a flaky connection, and treating it as stale would
+  // cause an automatic reload loop. The write path still rejects stale data.
   function peek(id: string) {
     if (typeof id !== "string" || id === "") return "active";
     if (!active) return "free";
     if (active.id === id) return "active";
     const boot = boots.get(id);
-    if (boot !== undefined && boot > active.lastWriteAt) return "fresh";
+    if (boot === undefined) return "unknown";
+    if (boot > active.lastWriteAt) return "fresh";
     return "stale";
   }
 

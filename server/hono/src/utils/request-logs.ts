@@ -32,6 +32,7 @@ type SqlValue = string | number | bigint | boolean | Uint8Array | null;
 export interface RequestLogsOptions {
   saveDir?: string;
   maxTotalBytes?: number;
+  maxPluginBytes?: number;
   minRows?: number;
   rotateEveryNRows?: number;
 }
@@ -65,6 +66,7 @@ type RouteGuard = (c: Context) => boolean | Promise<boolean>;
 // prompt size. MIN_ROWS guarantees the most recent requests survive even if
 // each one alone exceeds the budget.
 const MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+const MAX_PLUGIN_BYTES = 32 * 1024 * 1024;
 const MIN_ROWS = 50;
 // Per-entry cap. ~2MB is well past the largest real prompt (a 200k-token
 // context is ~800KB of JSON), so truncation only fires on genuinely abnormal
@@ -314,6 +316,7 @@ function createRequestLogs(opts: RequestLogsOptions = {}) {
   db.exec("PRAGMA auto_vacuum = INCREMENTAL");
 
   const maxTotalBytes = opts.maxTotalBytes ?? MAX_TOTAL_BYTES;
+  const maxPluginBytes = opts.maxPluginBytes ?? MAX_PLUGIN_BYTES;
   const minRows = opts.minRows ?? MIN_ROWS;
   const rotateEvery = opts.rotateEveryNRows ?? ROTATE_EVERY_N_ROWS;
 
@@ -404,6 +407,18 @@ function createRequestLogs(opts: RequestLogsOptions = {}) {
                 FROM requests
             )
             WHERE running > ? AND rn > ?
+        )
+    `);
+
+  const stmtRotatePlugin = db.prepare(`
+        DELETE FROM requests WHERE id IN (
+            SELECT id FROM (
+                SELECT id,
+                       SUM(size_bytes) OVER (ORDER BY id DESC) AS running
+                FROM requests
+                WHERE source = 'plugin'
+            )
+            WHERE running > ?
         )
     `);
 
@@ -498,6 +513,7 @@ function createRequestLogs(opts: RequestLogsOptions = {}) {
 
   function rotateNow() {
     insertedSinceRotate = 0;
+    stmtRotatePlugin.run(maxPluginBytes);
     stmtRotate.run(maxTotalBytes, minRows);
     reclaimFreePages();
   }
@@ -699,6 +715,7 @@ function createRequestLogs(opts: RequestLogsOptions = {}) {
       requestBytes: Number((req as UnknownRecord).bytes),
       usageCount: Number((usg as UnknownRecord).n),
       maxTotalBytes,
+      maxPluginBytes,
     };
   }
 
@@ -843,6 +860,7 @@ export {
   ROUTES,
   MAX_BODY_BYTES,
   MAX_TOTAL_BYTES,
+  MAX_PLUGIN_BYTES,
   MIN_ROWS,
   truncateBody,
   truncateTail,

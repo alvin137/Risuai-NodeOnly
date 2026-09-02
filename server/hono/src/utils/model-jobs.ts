@@ -60,6 +60,10 @@ interface CreateJobInput extends UnknownRecord {
   generationId?: unknown;
   adapterKind?: unknown;
   model?: unknown;
+  modelLabel?: unknown;
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  maxContext?: unknown;
   kind?: unknown;
   streaming?: unknown;
   timeoutMs?: unknown;
@@ -234,9 +238,13 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
             generation_id TEXT,
             adapter_kind TEXT,
             model TEXT,
+            model_label TEXT,
             target_origin TEXT,
             kind TEXT NOT NULL DEFAULT 'main',
             streaming INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            max_context INTEGER,
             status TEXT NOT NULL,
             upstream_status INTEGER,
             content_type TEXT,
@@ -271,6 +279,26 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
   } catch {
     /* column already present */
   }
+  try {
+    db.exec(`ALTER TABLE model_jobs ADD COLUMN model_label TEXT`);
+  } catch {
+    /* column already present */
+  }
+  try {
+    db.exec(`ALTER TABLE model_jobs ADD COLUMN input_tokens INTEGER`);
+  } catch {
+    /* column already present */
+  }
+  try {
+    db.exec(`ALTER TABLE model_jobs ADD COLUMN output_tokens INTEGER`);
+  } catch {
+    /* column already present */
+  }
+  try {
+    db.exec(`ALTER TABLE model_jobs ADD COLUMN max_context INTEGER`);
+  } catch {
+    /* column already present */
+  }
 
   // Resumable sends: one tombstone per chat marking "a send was started here
   // and has not concluded". Holds NO pipeline state — the send's durable
@@ -287,8 +315,8 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
     `);
 
   const stmtInsert = db.prepare(`
-        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, target_origin, kind, streaming, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
   const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
   const stmtRunningForChat = db.prepare(
@@ -401,6 +429,7 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
       generationId: row.generation_id,
       adapterKind: row.adapter_kind,
       model: row.model ?? undefined,
+      modelLabel: row.model_label ?? undefined,
       targetOrigin: row.target_origin ?? undefined,
       kind: row.kind,
       streaming: !!row.streaming,
@@ -411,6 +440,9 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
       createdAt: row.created_at,
       endedAt: row.ended_at ?? undefined,
       bytes: active ? active.bytesWritten : row.bytes,
+      inputTokens: row.input_tokens ?? undefined,
+      outputTokens: row.output_tokens ?? undefined,
+      maxContext: row.max_context ?? undefined,
       claimed: !!row.claimed,
     };
   }
@@ -629,9 +661,19 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
       typeof arg.generationId === "string" ? arg.generationId : null,
       typeof arg.adapterKind === "string" ? arg.adapterKind : null,
       typeof arg.model === "string" ? arg.model.slice(0, 128) : null,
+      typeof arg.modelLabel === "string" ? arg.modelLabel.slice(0, 128) : null,
       parsedTarget.origin + parsedTarget.pathname,
       kind,
       arg.streaming ? 1 : 0,
+      Number.isFinite(arg.inputTokens)
+        ? Math.max(0, Math.round(arg.inputTokens as number))
+        : null,
+      Number.isFinite(arg.outputTokens)
+        ? Math.max(0, Math.round(arg.outputTokens as number))
+        : null,
+      Number.isFinite(arg.maxContext)
+        ? Math.max(0, Math.round(arg.maxContext as number))
+        : null,
       Date.now(),
     );
     activeJobs.set(jobId, job);
