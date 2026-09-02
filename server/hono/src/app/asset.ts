@@ -76,7 +76,7 @@ const BULK_BATCH = 50;
 assetApp.post('/bulk-read', async (c) => {
     //if(!await checkAuth(req, res)){ return; }
     try {
-        const keys = c.req.raw.body; // string[] — decoded key strings
+        const keys = await c.req.json<unknown>(); // string[] — decoded key strings
         if(!Array.isArray(keys)){
           return c.json({ error: 'Body must be a JSON array of keys' }, 400);
         }
@@ -142,14 +142,17 @@ assetApp.post('/bulk-read', async (c) => {
 assetApp.post('/bulk-write', async (c) => {
     if (!checkActiveSession(c)) return c.json({ error: 'Session deactivated' }, 423);
     try {
-        const entries = c.req.raw.body; // {key: string, value: base64}[]
+        const entries = await c.req.json<unknown>(); // {key: string, value: base64}[]
         if(!Array.isArray(entries)){
           return c.json({ error: 'Body must be a JSON array of {key, value}' }, 400);
         }
         for(let i = 0; i < entries.length; i += BULK_BATCH){
             const batch = entries.slice(i, i + BULK_BATCH);
             const writeBatch = sqliteDb.transaction(() => {
-                for(const { key, value } of batch){
+                for(const entry of batch){
+                    if (!entry || typeof entry !== 'object') throw new Error('Invalid bulk-write entry');
+                    const { key, value } = entry as { key?: unknown; value?: unknown };
+                    if (typeof key !== 'string' || typeof value !== 'string') throw new Error('Invalid bulk-write entry');
                     kvSet(key, Buffer.from(value, 'base64'));
                 }
             });
@@ -158,4 +161,3 @@ assetApp.post('/bulk-write', async (c) => {
         return c.json({ success: true, count: entries.length });
     } catch(error){ throw error; }
 });
-

@@ -8,7 +8,6 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { checkAuth } from "../api";
 import {
   kvDelPrefix,
   clearEntities,
@@ -22,6 +21,7 @@ import {
   invalidateDbCache,
   REMOTE_MIGRATION_MARKER_KEY,
 } from "../../utils/asset.util";
+import { pluginStorage } from "../../utils/plugin-storage-store.js";
 import { checkActiveSession } from "../session";
 import { DB_BLOB_KEY } from "./db";
 
@@ -81,6 +81,10 @@ function clearExistingData() {
   // Cold-storage rows belong to the previous save and otherwise survive a
   // save-folder replacement as unreachable orphan data.
   kvDelPrefix("coldstorage/");
+  // A save-folder migration is a full replacement. Incoming plugin rows are
+  // copied after this deletion, or legacy pluginCustomStorage is re-split on
+  // the next database decode.
+  kvDelPrefix(pluginStorage.PREFIX);
   // Clear remote-block migration marker — newly imported database.bin may
   // contain REMOTE blocks (it usually does, since save-folder imports
   // preserve upstream's split-character format) and we want the migration

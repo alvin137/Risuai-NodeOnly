@@ -2,13 +2,34 @@ import { Hono } from "hono";
 import { decodeRisuSave, encodeRisuSaveLegacy, isHex, normalizeJSON, calculateHash } from "../../utils/util";
 import { kvGet, kvSet } from "../../utils/db";
 import { applyPatch } from "fast-json-patch";
-import { dbCache, saveTimers, SAVE_INTERVAL, queueStorageOperation, decodeDatabaseWithPersistentChatIds, initChatStore, stripChatsFromDb, persistDbCacheWithChats, createBackupAndRotate, computeBufferEtag, setDbetag, getDbetag, findChatInternalFieldOps, clearPersistFailure, recordPersistFailure, currentPersistWarning } from "../../utils/asset.util";
+import { dbCache, saveTimers, SAVE_INTERVAL, queueStorageOperation, ensureDatabaseCache, persistDbCacheWithChats, createBackupAndRotate, computeBufferEtag, setDbetag, getDbetag, findChatInternalFieldOps, clearPersistFailure, recordPersistFailure, currentPersistWarning } from "../../utils/asset.util";
 import { checkActiveSession } from "../session";
+import { createPatchHashCache, decodePointerSegment } from "../../utils/patch-hash-cache.js";
+import { clonePatchSnapshot } from "../../utils/patch-selective-clone.js";
+import { findAssetManifestLossOwners } from "../../utils/asset-manifest-migration.js";
+import { pluginStorage } from "../../utils/plugin-storage-store.js";
 
 export const patchApp = new Hono();
 
 // Configuration flags for patch-based sync
 const enablePatchSync = true;
+export const databasePatchHashCache = createPatchHashCache(calculateHash);
+const PLUGIN_STORAGE_POINTER = "/pluginCustomStorage";
+const PLUGIN_STORAGE_KV_OPS = new Set(["add", "replace", "remove"]);
+function partitionPluginStorageOps(input: unknown) {
+  const kvOps: any[] = [], rejected: any[] = [], rest: any[] = [];
+  for (const op of Array.isArray(input) ? input : []) {
+    const path = typeof op?.path === "string" ? op.path : "";
+    const from = typeof op?.from === "string" ? op.from : "";
+    const inSubtree = (pointer: string) => pointer === PLUGIN_STORAGE_POINTER || pointer.startsWith(`${PLUGIN_STORAGE_POINTER}/`);
+    if (!inSubtree(path) && !inSubtree(from)) { rest.push(op); continue; }
+    const tail = path.slice(PLUGIN_STORAGE_POINTER.length + 1);
+    if (path.startsWith(`${PLUGIN_STORAGE_POINTER}/`) && !tail.includes("/") && PLUGIN_STORAGE_KV_OPS.has(op.op) && !from) {
+      kvOps.push({ op: op.op, key: decodePointerSegment(tail), value: op.value });
+    } else rejected.push(op);
+  }
+  return { kvOps, rejected, rest };
+}
 
 
 // TODO: Add authentication and session checks as needed
@@ -21,7 +42,7 @@ patchApp.post("", async(c) => {
   if (!checkActiveSession(c)) return c.json({ error: 'Session deactivated' }, 423);
   const filePath = c.req.header("file-path");
   const body = await c.req.json();
-  const patch = body.patch;
+  let patch = body.patch;
   const expectedHash = body.expectedHash;
 
   if (!filePath || !patch || !expectedHash) 
@@ -34,21 +55,17 @@ patchApp.post("", async(c) => {
       const decodedKey = Buffer.from(filePath, "hex").toString("utf-8");
       
       if (!dbCache[filePath]) {
-        const fileContent = kvGet(decodedKey);
-        if (fileContent) {
-          const decoded = decodedKey === "database/database.bin"
-            ? await decodeDatabaseWithPersistentChatIds(fileContent)
-            : normalizeJSON(await decodeRisuSave(fileContent));
-          if (decodedKey === "database/database.bin") {
-            initChatStore(decoded);
-            dbCache[filePath] = normalizeJSON(stripChatsFromDb(decoded));
+        if (decodedKey === "database/database.bin") {
+          dbCache[filePath] = (await ensureDatabaseCache()) ?? {};
         } else {
-          dbCache[filePath] = decoded;
+          const fileContent = kvGet(decodedKey);
+          dbCache[filePath] = fileContent
+            ? normalizeJSON(await decodeRisuSave(fileContent))
+            : {};
         }
       } else {
         dbCache[filePath] = normalizeJSON(dbCache[filePath]);
       }
-    }
 
       // Reject patch ops that touch chat-internal fields. Lazy loading
       // strips chats to stubs in dbCache; the only legitimate chat ops
@@ -81,8 +98,31 @@ patchApp.post("", async(c) => {
           currentEtag,
         }, 409);
       }
+
+    let pluginKvOps: any[] = [];
+    if (decodedKey === "database/database.bin") {
+      const partition = partitionPluginStorageOps(patch);
+      if (partition.rejected.length > 0) {
+        return c.json({ error: "Patch rejected: unsupported op on pluginCustomStorage", code: "PLUGIN_STORAGE_OPS_REJECTED" }, 409);
+      }
+      pluginKvOps = partition.kvOps;
+      patch = partition.rest;
+    }
+    const applyPluginKvOps = () => {
+      try {
+        for (const op of pluginKvOps) {
+          if (op.op === "remove") pluginStorage.remove(op.key);
+          else pluginStorage.set(op.key, op.value);
+        }
+      } catch (error) {
+        recordPersistFailure(error, "patch:plugin-storage");
+        throw error;
+      }
+    };
     
-    const serverHash = calculateHash(dbCache[filePath]).toString(16);
+    const serverHash = decodedKey === "database/database.bin"
+      ? databasePatchHashCache.hash(dbCache[filePath]).toString(16)
+      : calculateHash(dbCache[filePath]).toString(16);
 
     if (expectedHash !== serverHash) {
       console.log(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
@@ -94,13 +134,53 @@ patchApp.post("", async(c) => {
       return c.json({error: "Hash mismatch", currentEtag}, 409);
     }
     
+    if (Array.isArray(patch) && patch.length === 0) {
+      applyPluginKvOps();
+      if (pluginKvOps.length > 0 && decodedKey === "database/database.bin") {
+        setDbetag(computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]))));
+      }
+      const persistWarning = currentPersistWarning();
+      return c.json({
+        success: true,
+        appliedOperations: pluginKvOps.length,
+        etag: decodedKey === "database/database.bin" ? getDbetag() : undefined,
+        ...(persistWarning ? { persistWarning } : {}),
+      });
+    }
+
+    const previous = dbCache[filePath];
+    const snapshot = decodedKey === "database/database.bin"
+      ? clonePatchSnapshot(previous, patch)
+      : structuredClone(previous);
     let result;
     try {
-      result = applyPatch(dbCache[filePath], patch, true);
+      result = applyPatch(snapshot, patch, true);
     } catch (patchErr) {
       delete dbCache[filePath];
       throw patchErr;
     }
+    const next = result.newDocument;
+    const validRoot = next !== null && typeof next === "object"
+      && (decodedKey !== "database/database.bin" || !Array.isArray(next));
+    if (!validRoot) {
+      return c.json({ error: "Patch must leave the document as an object" }, 400);
+    }
+    if (decodedKey === "database/database.bin") {
+      const losses = findAssetManifestLossOwners(previous, next);
+      if (losses.length > 0) {
+        const currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(previous)));
+        setDbetag(currentEtag);
+        return c.json({
+          error: "Patch rejected: owner would lose its asset manifest without an inline asset list",
+          code: "ASSET_MANIFEST_GUARD_REJECTED",
+          assetManifestGuardRejected: true,
+          currentEtag,
+        }, 409);
+      }
+      databasePatchHashCache.update(previous, next, patch);
+    }
+    dbCache[filePath] = next;
+    applyPluginKvOps();
 
     if (saveTimers[filePath]) {
       clearTimeout(saveTimers[filePath]);
@@ -115,7 +195,7 @@ patchApp.post("", async(c) => {
             kvSet(decodedKey, data);
           } catch (err) {
             if (err && typeof err === 'object') {
-              try { err.attemptedSize = data.length; } catch { }
+              try { (err as { attemptedSize?: number }).attemptedSize = data.length; } catch { }
             }
             throw err;
           }
@@ -142,9 +222,14 @@ patchApp.post("", async(c) => {
       setDbetag(computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]))));
     }
 
-    const responsePayload = {
+    const responsePayload: {
+      success: boolean;
+      appliedOperations: number;
+      etag: string | null | undefined;
+      persistWarning?: ReturnType<typeof currentPersistWarning>;
+    } = {
       success: true,
-      appliedOperations: result.length,
+      appliedOperations: result.length + pluginKvOps.length,
       etag: decodedKey === "database/database.bin" ? getDbetag() : undefined,
     };
 
@@ -160,4 +245,3 @@ patchApp.post("", async(c) => {
     return c.json({error: 'Failed to apply patch'}, 500);
 }
 })
-

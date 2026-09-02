@@ -29,8 +29,6 @@ import {
   kvList,
   kvListWithSizes,
   kvSet,
-  kvSet,
-  kvSize,
   db as sqliteDb,
 } from "../../utils/db";
 import path from "node:path";
@@ -50,8 +48,38 @@ import {
   setImportProgress,
 } from "./migrate";
 import { checkActiveSession } from "../session";
+import { pluginStorage } from "../../utils/plugin-storage-store.js";
 
 export const backupApp = new Hono();
+
+async function buildFullExportDbValue() {
+  const raw = kvGet("database/database.bin");
+  if (!raw) return null;
+  if (pluginStorage.list().length === 0) return Buffer.from(raw);
+  const database: any = await decodeRisuSave(raw);
+  const merged = pluginStorage.readAll();
+  const inline = database.pluginCustomStorage;
+  if (inline && typeof inline === "object") {
+    for (const key of Object.keys(inline)) Object.defineProperty(merged, key, {
+      value: Object.getOwnPropertyDescriptor(inline, key)!.value,
+      enumerable: true, writable: true, configurable: true,
+    });
+  }
+  database.pluginCustomStorage = merged;
+  return Buffer.from(encodeRisuSaveLegacy(database));
+}
+
+async function estimateServerBackupSize() {
+  let total = (await buildFullExportDbValue())?.length || 0;
+  for (const prefix of ["assets/", "coldstorage/", "inlay_meta/"]) {
+    total += kvListWithSizes(prefix).reduce((sum, entry) => sum + entry.size, 0);
+  }
+  for (const entry of await listInlayFiles()) {
+    try { total += (await fs.stat(entry.filePath)).size; } catch {}
+    try { total += (await fs.stat(getInlaySidecarPath(entry.id))).size; } catch {}
+  }
+  return total;
+}
 
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Minimum free disk space headroom multiplier: require 2× the backup size to be free
@@ -123,7 +151,7 @@ if (!existsSync(backupsDir)) {
   }
 }
 writeBackupPathMarker(backupsDir);
-const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
+export const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
 
 export function listColdStorageBackupEntries() {
   const canonicalKeys = Array.from(
@@ -525,6 +553,9 @@ async function importBackupFromSource(
         writeStagingSidecarSync(id, info);
       }
     }
+    // Full backup import replaces plugin storage too. The backup carries it
+    // inside database.risudat and the post-import decode splits it back to KV.
+    kvDelPrefix(pluginStorage.PREFIX);
     sqliteDb.exec("COMMIT");
   } catch (error) {
     try {
@@ -599,6 +630,7 @@ async function importBackupFromSource(
 backupApp.post("/server/save", async (c) => {
   try {
     await flushPendingDb();
+    const exportDbValue = await buildFullExportDbValue();
 
     // Pre-flight disk check — bail before streaming if the target dir
     // can't fit the backup. Avoids wasted minutes + half-written tmp files.
@@ -674,7 +706,7 @@ backupApp.post("/server/save", async (c) => {
     ];
 
     const totalEntries = namespacedEntries.length + 1;
-    const totalBytes = namespacedEntries.reduce((sum, e) => sum + e.size, 0);
+    const totalBytes = namespacedEntries.reduce((sum, e) => sum + e.size, 0) + (exportDbValue?.length || 0);
 
     const filename = `risu-backup-${Date.now()}.bin`;
     const finalPath = path.join(backupsDir, filename);
@@ -730,7 +762,7 @@ backupApp.post("/server/save", async (c) => {
             }
             if (closed)
               throw new Error("Client disconnected during backup save");
-            const dbValue = kvGet("database/database.bin");
+            const dbValue = exportDbValue;
             if (dbValue) {
               const ok = writeStream.write(
                 encodeBackupEntry("database.risudat", dbValue),
@@ -1060,6 +1092,7 @@ backupApp.get("/export", async (c) => {
       settingsDbValue = plan.dbValue;
       settingsAssetNames = plan.keepNames;
     }
+    const exportDbValue = settingsOnly ? settingsDbValue : await buildFullExportDbValue();
 
     const skipInlay = settingsOnly || target === "upstream";
     const inlayFiles = skipInlay ? [] : await listInlayFiles();
@@ -1122,9 +1155,7 @@ backupApp.get("/export", async (c) => {
       ...sidecarEntries.filter(Boolean),
     ].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
 
-    const dbSize = settingsOnly
-      ? settingsDbValue!.length
-      : kvSize("database/database.bin");
+    const dbSize = exportDbValue?.length || 0;
     const totalBytes =
       namespacedEntries.reduce((sum, entry) => {
         return (
@@ -1160,9 +1191,7 @@ backupApp.get("/export", async (c) => {
           }
         }
         if (dbSize) {
-          const dbValue = settingsOnly
-            ? settingsDbValue
-            : kvGet("database/database.bin");
+          const dbValue = exportDbValue;
           if (dbValue) {
             await writer.write(encodeBackupEntry("database.risudat", dbValue));
           }
@@ -1368,7 +1397,8 @@ backupApp.put("/boot-reminder", async (c, next) => {
   if (!checkActiveSession(c))
     return c.json({ error: "Session deactivated" }, 423);
   try {
-    const enabled = !!c.req.json().enabled;
+    const body = await c.req.json<{ enabled?: unknown }>();
+    const enabled = !!body.enabled;
     kvSet(BOOT_REMINDER_KEY, Buffer.from(enabled ? "1" : "0", "utf-8"));
     return c.json({ enabled });
   } catch (err) {
@@ -1394,8 +1424,8 @@ backupApp.put("/server/path", async (c, next) => {
   if (!checkActiveSession(c))
     return c.json({ error: "Session deactivated" }, 423);
   try {
-    const next =
-      typeof c.req.json()?.path === "string" ? c.req.json().path.trim() : "";
+    const body = await c.req.json<{ path?: unknown }>();
+    const next = typeof body.path === "string" ? body.path.trim() : "";
     if (!next) {
       return c.json({ error: "Path required" }, 400);
     }

@@ -38,6 +38,18 @@ import {
 } from "./db";
 import { randomUUID } from "node:crypto";
 import type { character, Chat, Database } from "../types/database.types";
+import { createAssetManifestStore } from "./asset-manifest-store.js";
+import {
+  hydrateAssetManifests,
+  stripAssetManifests,
+} from "./asset-manifest-migration.js";
+import { pluginStorage } from "./plugin-storage-store.js";
+
+const manifestCacheBytes = process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES;
+export const assetManifestStore = createAssetManifestStore(
+  sqliteDb,
+  manifestCacheBytes ? { maxCacheBytes: Number(manifestCacheBytes) } : {},
+);
 
 // In-memory database cache for patch-based sync
 // dbCache stores the STRIPPED (stubs-only) version matching what the client sees.
@@ -425,15 +437,24 @@ const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
   : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
 let lastBackupTime: number | null = null;
 
-export function createBackupAndRotate() {
+export function createBackupAndRotate({ force = false }: { force?: boolean } = {}) {
   const now = Date.now();
-  if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
+  if (!force && lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
     return;
   }
-  lastBackupTime = now;
+  if (kvSize(DB_BLOB_KEY) === null) {
+    lastBackupTime = now;
+    return;
+  }
 
-  const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
-  kvCopyValue("database/database.bin", backupKey);
+  const snapshotId = (now / 100).toFixed();
+  const backupKey = `${DB_BACKUP_PREFIX}${snapshotId}.bin`;
+  sqliteDb.transaction(() => {
+    kvCopyValue(DB_BLOB_KEY, backupKey);
+    pluginStorage.snapshotTo(snapshotId);
+  })();
+  // A failed transaction must not suppress the next backup attempt.
+  lastBackupTime = now;
   trimSnapshotsToLimits();
 }
 
@@ -735,7 +756,10 @@ export async function persistDbCacheWithChats(
   const strippedDb = dbCache[filePath];
   if (!strippedDb) return;
   await ensureChatStore();
-  const fullDb = reassembleFullDb(strippedDb);
+  const fullDb = hydrateAssetManifests(
+    reassembleFullDb(strippedDb as Database),
+    assetManifestStore,
+  );
   // Disk protection guard: abort persist when reassemble produced metadata-only
   // chats. Writing them would lock the loss in (next /api/read returns the
   // stripped chat with no `_stub`, so hydration never re-merges fullChatStore).
@@ -778,6 +802,27 @@ export async function persistDbCacheWithChats(
   if (decodedKey === "database/database.bin") {
     initChatStore(fullDb);
   }
+}
+
+export function scheduleDatabasePersist(source = "database") {
+  if (saveTimers[DB_HEX_KEY]) clearTimeout(saveTimers[DB_HEX_KEY]);
+  const timer = setTimeout(() => {
+    queueStorageOperation(async () => {
+      if (saveTimers[DB_HEX_KEY] !== timer) return;
+      try {
+        await persistDbCacheWithChats(DB_HEX_KEY, DB_BLOB_KEY);
+        clearPersistFailure();
+        try { createBackupAndRotate(); }
+        catch (error) { console.warn(`[${source}] Backup rotation failed:`, error); }
+      } catch (error) {
+        recordPersistFailure(error, source);
+        console.error(`[${source}] Database persist failed:`, error);
+      } finally {
+        if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
+      }
+    }).catch((error) => console.error(`[${source}] Storage queue failed:`, error));
+  }, SAVE_INTERVAL);
+  saveTimers[DB_HEX_KEY] = timer;
 }
 
 /**
@@ -1237,6 +1282,15 @@ export async function decodeDatabaseWithPersistentChatIds(
   const dbObj = normalizeJSON(await decodeRisuSave(raw));
   let needsPersist = false;
 
+  const pluginMigration = pluginStorage.migrateFromDb(dbObj, {
+    createSnapshot: () => createBackupAndRotate({ force: true }),
+    kvWinsOnRemigration: true,
+  });
+  if (pluginMigration.migrated) {
+    dbObj.pluginCustomStorage = {};
+    needsPersist = true;
+  }
+
   const hadMissingIds = assignMissingChatIds(dbObj);
   if (hadMissingIds) needsPersist = true;
 
@@ -1322,13 +1376,24 @@ export function setDbCache(key: string, value: unknown) {
   dbCache[key] = value;
 }
 
+export async function ensureDatabaseCache() {
+  if (dbCache[DB_HEX_KEY]) return dbCache[DB_HEX_KEY];
+  const raw = kvGet(DB_BLOB_KEY);
+  if (!raw) return null;
+  return getStrippedData(Buffer.from(raw), DB_HEX_KEY);
+}
+
 // Returns stripped data from the database
 export async function getStrippedData(value: Buffer, filePath: string) {
   const dbObj = await decodeDatabaseWithPersistentChatIds(value, {
     createBackup: true,
   });
   initChatStore(dbObj);
-  const stripped = normalizeJSON(stripChatsFromDb(dbObj));
+  const stripped = normalizeJSON(
+    stripAssetManifests(stripChatsFromDb(dbObj), assetManifestStore, {
+      activate: "reconcile",
+    }).db,
+  );
   // Populate dbCache so patch endpoint uses the same data
   setDbCache(filePath, stripped);
 
@@ -1433,11 +1498,12 @@ export function trimSnapshotsToLimits() {
   // live blob), not its logical size — chunked snapshots share chunks, so a
   // logical measure would over-trim ones that cost almost nothing on disk.
   const entries = kvList(DB_BACKUP_PREFIX)
+    .filter((key) => /^database\/dbbackup-\d+\.bin$/.test(key))
     .map((key) => {
       const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
       return {
         key,
-        size: snapshotFootprint(key),
+        size: snapshotFootprint(key) + pluginStorage.snapshotBytes(String(tsRaw)),
         ts: Number.isFinite(tsRaw) ? tsRaw : 0,
       };
     })
@@ -1457,7 +1523,11 @@ export function trimSnapshotsToLimits() {
       toDelete.push(e.key);
     }
   }
-  for (const key of toDelete) kvDel(key);
+  for (const key of toDelete) {
+    const id = key.slice(DB_BACKUP_PREFIX.length, -4);
+    kvDel(key);
+    pluginStorage.dropSnapshot(id);
+  }
   return { kept: entries.length - toDelete.length, removed: toDelete.length };
 }
 
@@ -1469,12 +1539,13 @@ export function trimSnapshotsToLimits() {
 //                  the snapshots would cost WITHOUT dedup. Drives the "saved by
 //                  deduplication" figure; never used for trimming.
 export function snapshotUsage() {
-  const keys = kvList(DB_BACKUP_PREFIX);
+  const keys = kvList(DB_BACKUP_PREFIX).filter((key) => /^database\/dbbackup-\d+\.bin$/.test(key));
   let bytes = 0,
     logicalBytes = 0;
   for (const k of keys) {
-    bytes += snapshotFootprint(k);
-    logicalBytes += kvSize(k) || 0;
+    const id = k.slice(DB_BACKUP_PREFIX.length, -4);
+    bytes += snapshotFootprint(k) + pluginStorage.snapshotBytes(id);
+    logicalBytes += (kvSize(k) || 0) + pluginStorage.snapshotLogicalBytes(id);
   }
   return { count: keys.length, bytes, logicalBytes };
 }

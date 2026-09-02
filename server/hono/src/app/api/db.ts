@@ -27,6 +27,7 @@ import {
   REMOTE_MIGRATION_MARKER_KEY,
   decodeDatabaseWithPersistentChatIds,
   snapshotUsage,
+  assetManifestStore,
 } from "../../utils/asset.util";
 import {
   kvSize,
@@ -41,16 +42,18 @@ import {
   isDbBlobChunked,
   reclaimableChunkBytes,
   gcChunks,
+  kvListWithSizesAndUpdatedAt,
 } from "../../utils/db";
 import { decodeRisuSave } from "../../utils/util";
-import { checkAuth } from "../api";
 import fs from "node:fs/promises";
 import {
   backupsDir,
+  BACKUP_FILENAME_REGEX,
   DEFAULT_BACKUPS_DIR,
   listColdStorageBackupEntries,
 } from "./backup";
 import { checkActiveSession } from "../session";
+import { pluginStorage } from "../../utils/plugin-storage-store.js";
 
 export const dbApp = new Hono();
 
@@ -58,6 +61,7 @@ export const dbApp = new Hono();
 
 export const DB_BLOB_KEY = "database/database.bin";
 const DB_BACKUP_PREFIX = "database/dbbackup-";
+const DB_BACKUP_KEY_RE = /^database\/dbbackup-(\d+)\.bin$/;
 const ASSET_PREFIXES = [
   "assets/",
   "remotes/",
@@ -68,9 +72,9 @@ const ASSET_PREFIXES = [
   "coldstorage/",
 ];
 
-function statsBasename(s) {
+function statsBasename(s: unknown): string {
   if (!s) return "";
-  return String(s).replace(/\\/g, "/").split("/").pop();
+  return String(s).replace(/\\/g, "/").split("/").pop() ?? "";
 }
 
 // Every stored asset reference reachable from the DB. Keep this aligned with
@@ -103,6 +107,7 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
         for (const k of Object.keys(cha.vits.files)) add(cha.vits.files[k]);
       if (Array.isArray(cha.ccAssets))
         for (const a of cha.ccAssets) add(a?.uri);
+      add(cha.gptSoVitsConfig?.ref_audio_data?.assetId);
     }
   }
   if (Array.isArray(dbObj.modules)) {
@@ -115,6 +120,7 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
   if (Array.isArray(dbObj.personas)) {
     for (const p of dbObj.personas) {
       add(p?.icon);
+      add(p?.image);
       const embedded = p?.embeddedModule;
       if (includeModuleAssets && Array.isArray(embedded?.assets)) {
         for (const a of embedded.assets) add(a?.[1]);
@@ -128,7 +134,77 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
         add(item.imgFile);
     }
   }
+  if (dbObj.pluginCustomStorage && typeof dbObj.pluginCustomStorage === "object") {
+    for (const value of Object.values(dbObj.pluginCustomStorage)) for (const ref of extractAssetRefs(value)) add(ref);
+  }
   return set;
+}
+
+function extractAssetRefs(value: unknown) {
+  let text = "";
+  try { text = typeof value === "string" ? value : JSON.stringify(value) || ""; } catch { return []; }
+  return Array.from(text.matchAll(/assets[/\\][\w-]+\.\w+/g), (match) => match[0]);
+}
+
+function addExternalAssetRefs(target: Set<string>) {
+  for (const key of [...kvList("cache/plugin-storage/"), ...kvList(pluginStorage.PREFIX)]) {
+    const raw = kvGet(key); if (!raw) continue;
+    for (const ref of extractAssetRefs(Buffer.from(raw).toString("utf8"))) target.add(statsBasename(ref));
+  }
+  for (const descriptor of assetManifestStore.listLiveDescriptors()) {
+    const verified: any = assetManifestStore.verifyManifest(descriptor.id);
+    if (!verified.ok) throw new Error(`Asset manifest verification failed: ${descriptor.id}`);
+    for (const item of assetManifestStore.loadItems(descriptor.id) || []) target.add(statsBasename(item?.[1]));
+  }
+}
+
+const AUTO_SWEEP_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemotes = false }: { includeAssets: boolean; assetGraceMs?: number; includeRemotes?: boolean }) {
+  await flushPendingDb();
+  const raw = kvGet(DB_BLOB_KEY); if (!raw) return { error: "No database blob" };
+  const database: any = await decodeRisuSave(raw);
+  if (!database || !Array.isArray(database.characters)) return { error: "Database decode failed" };
+  const referenced = buildUncleanableSet(database);
+  const assets = includeAssets ? kvListWithSizesAndUpdatedAt("assets/") : [];
+  try {
+    for (const descriptor of assetManifestStore.listLiveDescriptors()) {
+      const verified: any = assetManifestStore.verifyManifest(descriptor.id);
+      if (!verified.ok) throw new Error(`Asset manifest verification failed: ${descriptor.id}`);
+      for (const item of assetManifestStore.loadItems(descriptor.id) || []) referenced.add(statsBasename(item?.[1]));
+    }
+  } catch (error) { return { error: `Manifest reference scan failed — refusing to purge: ${(error as Error).message}` }; }
+  // Check the DB walk before plugin KV references are added: plugin data must
+  // not mask a malformed/empty decoded database and make a full purge appear safe.
+  if (referenced.size === 0 && assets.length > 0) return { error: "Reference scan produced no references — refusing to purge" };
+  for (const key of [...kvList("cache/plugin-storage/"), ...kvList(pluginStorage.PREFIX)]) {
+    const raw = kvGet(key); if (!raw) continue;
+    for (const ref of extractAssetRefs(Buffer.from(raw).toString("utf8"))) referenced.add(statsBasename(ref));
+  }
+  const now = Date.now();
+  const assetVictims = assets.filter((entry) => !referenced.has(statsBasename(entry.key)) && !(assetGraceMs > 0 && now - Number(entry.updated_at || 0) <= assetGraceMs));
+  const remoteVictims: typeof assets = [], metadataToCreate: string[] = []; let remotesScanned = 0;
+  if (includeRemotes) {
+    const characterIds = new Set(database.characters.map((value: any) => value?.chaId).filter(Boolean));
+    const rows = kvListWithSizesAndUpdatedAt("remotes/"); const byKey = new Map(rows.map((entry) => [entry.key, entry]));
+    for (const entry of rows) {
+      if (entry.key.endsWith(".meta")) continue; remotesScanned++;
+      const basename = statsBasename(entry.key); if (!basename.endsWith(".local.bin")) continue;
+      if (characterIds.has(basename.slice(0, -".local.bin".length))) continue;
+      const metadataKey = `${entry.key}.meta`, metadata = byKey.get(metadataKey);
+      if (!metadata) { metadataToCreate.push(metadataKey); continue; }
+      let lastUsed = 0;
+      try { lastUsed = Number(JSON.parse(Buffer.from(kvGet(metadataKey)!).toString("utf8"))?.lastUsed) || 0; } catch {}
+      if (now - Math.max(Number(entry.updated_at || 0), lastUsed) > AUTO_SWEEP_GRACE_MS) remoteVictims.push(entry, metadata);
+    }
+    for (const entry of rows) if (entry.key.endsWith(".meta") && !byKey.has(entry.key.slice(0, -5))) remoteVictims.push(entry);
+  }
+  const victims = [...assetVictims, ...remoteVictims];
+  sqliteDb.transaction(() => {
+    for (const key of metadataToCreate) kvSet(key, Buffer.from(JSON.stringify({ lastUsed: now })));
+    for (const entry of victims) kvDel(entry.key);
+  })();
+  if (victims.length) { try { checkpointWal("TRUNCATE"); } catch {} }
+  return { ok: true, deleted: assetVictims.length, assetsDeleted: assetVictims.length, remotesDeleted: remoteVictims.length, bytes: victims.reduce((sum, entry) => sum + entry.size, 0), scanned: assets.length + remotesScanned };
 }
 
 function statSafe(p) {
@@ -185,6 +261,7 @@ async function sumInlayFsBytes() {
 async function estimateServerBackupSize() {
   let total = 0;
   total += kvSize(DB_BLOB_KEY) || 0;
+  for (const it of pluginStorage.list()) total += it.size;
   for (const it of kvListWithSizes("assets/")) total += it.size;
   for (const it of kvListWithSizes("inlay_meta/")) total += it.size;
   for (const e of listColdStorageBackupEntries()) total += e.size;
@@ -260,12 +337,13 @@ dbApp.get("/stats", async (c, next) => {
       totalSize: dbBlobSize,
       count: dbBlobSize > 0 ? 1 : 0,
     };
-    const backupKeys = kvList(DB_BACKUP_PREFIX);
+    const backupKeys = kvList(DB_BACKUP_PREFIX).filter((key) => DB_BACKUP_KEY_RE.test(key));
     let backupTotal = 0;
     let backupOldest = null,
       backupNewest = null;
     for (const k of backupKeys) {
-      const sz = kvSize(k) || 0;
+      const snapshotId = k.slice(DB_BACKUP_PREFIX.length, -4);
+      const sz = (kvSize(k) || 0) + pluginStorage.snapshotBytes(snapshotId);
       backupTotal += sz;
       const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
       if (Number.isFinite(tsRaw)) {
@@ -323,15 +401,20 @@ dbApp.get("/stats", async (c, next) => {
       }
       trashed.available = true;
     }
-    if (stripped) {
+    if (stripped && Array.isArray(stripped.characters)) {
       const uncleanable = buildUncleanableSet(stripped);
-      for (const it of kvListWithSizes("assets/")) {
-        if (!uncleanable.has(statsBasename(it.key))) {
-          orphan.count++;
-          orphan.totalSize += it.size;
+      try {
+        addExternalAssetRefs(uncleanable);
+        for (const it of kvListWithSizes("assets/")) {
+          if (!uncleanable.has(statsBasename(it.key))) {
+            orphan.count++;
+            orphan.totalSize += it.size;
+          }
         }
+        orphan.available = true;
+      } catch {
+        orphan.available = false;
       }
-      orphan.available = true;
     }
 
     const estimatedBackupSize = await estimateServerBackupSize();
@@ -472,6 +555,7 @@ dbApp.get("/stats/characters", async (c, next) => {
     }
 
     const uncleanable = buildUncleanableSet(dbObj);
+    addExternalAssetRefs(uncleanable);
     let orphanCount = 0,
       orphanTotal = 0;
     for (const it of kvListWithSizes("assets/")) {
@@ -551,6 +635,23 @@ dbApp.get("/stats/modules", async (c, next) => {
   }
 });
 
+dbApp.post("/assets/purge-orphans", async (c) => {
+  if (!checkActiveSession(c)) return c.json({ error: "Session deactivated" }, 423);
+  const result = await queueStorageOperation(() => computeAssetSweep({ includeAssets: true }));
+  return "error" in result ? c.json(result, 400) : c.json(result);
+});
+
+dbApp.post("/assets/auto-sweep", async (c) => {
+  if (!checkActiveSession(c)) return c.json({ error: "Session deactivated" }, 423);
+  const body = await c.req.json<any>().catch(() => ({}));
+  const result = await queueStorageOperation(() => computeAssetSweep({
+    includeAssets: body?.assets === true,
+    assetGraceMs: AUTO_SWEEP_GRACE_MS,
+    includeRemotes: true,
+  }));
+  return "error" in result ? c.json(result, 400) : c.json(result);
+});
+
 dbApp.post("/optimize", async (c, next) => {
   if (!checkActiveSession(c))
     return c.json({ error: "Session deactivated" }, 423);
@@ -560,11 +661,11 @@ dbApp.post("/optimize", async (c, next) => {
     const preDbSize = statSafe(dbFilePath)?.size ?? 0;
 
     const { free } = await diskFreeStat(saveDir);
-    if (preDbSize > 0 && free != null && free < preDbSize * 1.2) {
+    if (preDbSize > 0 && free != null && free < preDbSize * 2.2) {
       return c.json(
         {
           error: "Insufficient disk space for VACUUM",
-          required: Math.ceil(preDbSize * 1.2),
+          required: Math.ceil(preDbSize * 2.2),
           free,
         },
         400,
@@ -580,6 +681,7 @@ dbApp.post("/optimize", async (c, next) => {
       let gcDeleted = 0;
       try {
         gcDeleted = gcChunks();
+        gcDeleted += pluginStorage.gcBlobs();
       } catch (e) {
         console.warn("[Optimize] chunk gc failed:", e?.message || e);
       }
@@ -648,8 +750,9 @@ dbApp.put("/snapshots/limits", async (c, next) => {
   if (!checkActiveSession(c))
     return c.json({ error: "Session deactivated" }, 423);
   try {
-    const rawCount = Number(c.req.json().maxCount);
-    const rawBytes = Number(c.req.json().maxBytes);
+    const body = await c.req.json<{ maxCount?: unknown; maxBytes?: unknown }>();
+    const rawCount = Number(body.maxCount);
+    const rawBytes = Number(body.maxBytes);
     if (
       !Number.isFinite(rawCount) ||
       rawCount < SNAPSHOT_LIMIT_MIN_COUNT ||
@@ -691,6 +794,7 @@ dbApp.put("/snapshots/limits", async (c, next) => {
 dbApp.get("/snapshots", async (c, next) => {
   try {
     const out = kvList(DB_BACKUP_PREFIX)
+      .filter((key) => DB_BACKUP_KEY_RE.test(key))
       .map((key) => {
         const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
         const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
@@ -700,7 +804,8 @@ dbApp.get("/snapshots", async (c, next) => {
         // (kvSize reassembles via the manifest; the marker's 13 bytes are not
         // what a user wants to see for a full backup.) Trimming still sizes by
         // snapshotFootprint in db.cjs, so this display change can't over-trim.
-        return { key, size: kvSize(key) || 0, timestamp: ts };
+        const snapshotId = key.slice(DB_BACKUP_PREFIX.length, -4);
+        return { key, size: (kvSize(key) || 0) + pluginStorage.snapshotLogicalBytes(snapshotId), timestamp: ts };
       })
       .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
     return c.json({ snapshots: out });
@@ -716,10 +821,15 @@ dbApp.delete("/snapshots", async (c, next) => {
     const key =
       typeof c.req.query("key") === "string" ? c.req.query("key") : "";
     // Restrict to snapshot prefix — never let this endpoint touch other kv keys.
-    if (!key.startsWith(DB_BACKUP_PREFIX)) {
+    const match = key.match(DB_BACKUP_KEY_RE);
+    if (!match) {
       return c.json({ error: "Invalid snapshot key" }, 400);
     }
-    kvDel(key);
+    const snapshotId = match[1]!;
+    sqliteDb.transaction(() => {
+      kvDel(key);
+      pluginStorage.dropSnapshot(snapshotId);
+    })();
     return c.json({ ok: true });
   } catch (err) {
     next(err);
@@ -734,8 +844,10 @@ dbApp.post("/snapshots/restore", async (c, next) => {
   if (!checkActiveSession(c))
     return c.json({ error: "Session deactivated" }, 423);
   try {
-    const key = typeof c.req.json()?.key === "string" ? c.req.json().key : "";
-    if (!key.startsWith(DB_BACKUP_PREFIX)) {
+    const body = await c.req.json<{ key?: unknown }>();
+    const key = typeof body?.key === "string" ? body.key : "";
+    const match = key.match(DB_BACKUP_KEY_RE);
+    if (!match) {
       return c.json({ error: "Invalid snapshot key" }, 400);
     }
     const blob = kvGet(key);
@@ -747,7 +859,11 @@ dbApp.post("/snapshots/restore", async (c, next) => {
       // /api/db/optimize. Without this, an in-flight save could land
       // after kvCopyValue and overwrite the restored snapshot.
       await flushPendingDb();
-      kvCopyValue(key, DB_BLOB_KEY);
+      const snapshotId = match[1]!;
+      sqliteDb.transaction(() => {
+        kvCopyValue(key, DB_BLOB_KEY);
+        pluginStorage.restoreFrom(snapshotId);
+      })();
       invalidateDbCache();
       // Snapshot may pre-date the remote-block migration. Clear the marker
       // so migrateRemoteBlocksIfNeeded re-evaluates against the restored

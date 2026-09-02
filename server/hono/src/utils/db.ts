@@ -8,6 +8,9 @@ if (!fs.existsSync(saveDir)) {
     fs.mkdirSync(saveDir, { recursive: true });
 }
 const dbPath = path.join(saveDir, 'risuai.db');
+// Keep VACUUM/temp files beside the database. Termux may not provide /tmp and
+// Docker commonly mounts it as RAM, where a large VACUUM can trigger an OOM.
+if (!process.env.SQLITE_TMPDIR) process.env.SQLITE_TMPDIR = saveDir;
 const db = new Database(dbPath);
 
 // WAL mode: better concurrent read performance, single-writer
@@ -97,6 +100,7 @@ const stmtKvSet    = db.query<unknown, [string, Uint8Array, number]>(`INSERT OR 
 const stmtKvList   = db.query<{key: string}, []>(`SELECT key FROM kv`);
 const stmtKvPrefix = db.query<{key: string}, [string]>(`SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'`);
 const stmtKvPrefixSizes = db.query<{key: string, size: number}, [string]>(`SELECT key, LENGTH(value) as size FROM kv WHERE key LIKE ? ESCAPE '\\'`);
+const stmtKvPrefixSizesUpdatedAt = db.query<{key: string, size: number, updated_at: number}, [string]>(`SELECT key, LENGTH(value) as size, updated_at FROM kv WHERE key LIKE ? ESCAPE '\\'`);
 const stmtKvDelPrefix = db.query<unknown, [string]>(`DELETE FROM kv WHERE key LIKE ? ESCAPE '\\'`);
 //const stmtKvSize      = db.query<{size: number}, [string]>(`SELECT LENGTH(value) as size FROM kv WHERE key = ?`);
 const stmtKvUpdatedAt = db.query<{updated_at: number}, [string]>(`SELECT updated_at FROM kv WHERE key = ?`);
@@ -161,6 +165,11 @@ function kvListWithSizes(prefix: string) {
     return stmtKvPrefixSizes.all(`${escaped}%`).map(r => ({ key: r.key, size: r.size }));
 }
 
+function kvListWithSizesAndUpdatedAt(prefix: string) {
+    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
+    return stmtKvPrefixSizesUpdatedAt.all(`${escaped}%`).map(r => ({ key: r.key, size: r.size, updated_at: r.updated_at }));
+}
+
 function checkpointWal(mode = 'TRUNCATE') {
     return db.exec(`PRAGMA wal_checkpoint(${mode})`);
 }
@@ -203,7 +212,7 @@ function clearEntities() {
 export {
     db,
     // KV
-    kvGet, kvSet, kvDel, kvList, kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue,
+    kvGet, kvSet, kvDel, kvList, kvDelPrefix, kvListWithSizes, kvListWithSizesAndUpdatedAt, kvSize, kvGetUpdatedAt, kvCopyValue,
     clearEntities,
     checkpointWal,
     gcChunks,

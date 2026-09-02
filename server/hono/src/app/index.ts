@@ -43,6 +43,9 @@ import {
   logger as serverLogger,
 } from "./api/logs.js";
 import { jwtSecret, savePath } from "../utils/util.js";
+import { assetManifestApp } from "./api/asset-manifests.js";
+import { pluginStorageApp } from "./api/plugin-storage.js";
+import { serverFeaturesApp } from "./api/server-features.js";
 
 const app = new Hono();
 
@@ -77,11 +80,12 @@ const publicPaths = [
   "/api/update-check",
   "/api/self-update",
   "/api/crypto",
+  "/api/public-stats",
+  "/api/supporters",
 ];
 const proxyExcludedPaths = ["/proxy", "/proxy2", "/proxy-stream-jobs"];
 function isPublicPath(path: string): boolean {
   if (publicPaths.includes(path)) return true;
-  if (path.startsWith("/api/asset/")) return true;
   if (path.startsWith("/hub-proxy")) return true; // Hub-proxy handles jwt itself
   if (
     proxyExcludedPaths.includes(path) ||
@@ -126,6 +130,9 @@ api.route("/tunnel", tunnelApp);
 api.route("/db", dbApp);
 api.route("/model-preset", modelPresetApp);
 api.route("/logs", serverLogsApp);
+api.route("/asset-manifests", assetManifestApp);
+api.route("/plugin-storage", pluginStorageApp);
+api.route("/", serverFeaturesApp);
 api.route("/", loginApp);
 modelJobs.registerRoutes(app);
 requestLogs.registerRoutes(app, { activeSession: checkActiveSession });
