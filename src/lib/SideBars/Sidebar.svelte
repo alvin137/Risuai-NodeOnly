@@ -100,7 +100,7 @@
   }
 
   let { openGrid = () => {}, hidden = false }: Props = $props();
-  initSupport();
+  // initSupport();
 
   sideBarClosing.set(false)
 
