@@ -23,7 +23,7 @@ import { runInlayScreen } from "./inlayScreen";
 import { runImageEmbedding } from "./transformers";
 import { runLuaEditTrigger } from "./scriptings";
 import { getModelInfo, LLMFlags } from "../model/modellist";
-import { resolveChatModelBinding, resolvePresetMaxOutputTokens, presetSupportsVision } from "./request/modelPresetBinding";
+import { resolveChatModelBinding, resolveClassicModelId, resolvePresetMaxOutputTokens, presetSupportsVision } from "./request/modelPresetBinding";
 import { hypaMemoryV3 } from "./memory/hypav3";
 import { getActiveHypaV3Preset } from "./memory/memoryPresets"
 import { resolveModelPresetContextBudget } from "./request/contextBudget"
@@ -31,7 +31,7 @@ import { getModuleAssets, getModuleLorebooks, getModules, getModuleToggles, getM
 import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetListHydration";
 import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
 import { pluginV2 } from "../plugins/plugins.svelte";
-import { chatGenKey, chatProcessStage, endGeneration, isChatGenerating, setGenerationStage, startGeneration } from "./generationState";
+import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 
 export interface OpenAIChat{
@@ -126,7 +126,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 } = {}):Promise<boolean> {
 
     chatProcessStage.set(0)
-    const abortSignal = arg.signal ?? (new AbortController()).signal
+    // Callers without a signal (multisend, commands, dev tools) get an
+    // internal controller that is registered with the generation entry below,
+    // so abortGeneration() reaches every send, not only UI-initiated ones.
+    const internalAbort = arg.signal ? null : new AbortController()
+    const abortSignal = arg.signal ?? internalAbort.signal
     const responseStartedAt = arg.responseStartedAt ?? performance.now()
     
     // NOTE: `throwError()` can be called before these are populated (e.g. HypaV3 early validation errors).
@@ -243,6 +247,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
     const generationId = v4()
+    if (internalAbort) registerAbort(genKey, internalAbort)
     startGeneration(genKey, generationId)
     // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
     // pipeline so a tab death anywhere in it (translate → memory → request)
@@ -251,6 +256,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     // No-op unless the server-side requests toggle is on.
     if (realChatId && !arg.preview && !arg.previewPrompt) {
         registerPendingSend(realChatId, generationId)
+    }
+    // Module-scoped result of the last preview: cleared up front so a failed
+    // preview cannot hand the previous prompt to the caller as if it were new.
+    if (arg.previewPrompt) {
+        previewBody = ''
     }
 
     if(chatProcessIndex === -1 && DBState.db.presetChain){
@@ -275,10 +285,35 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     const nowChatroom = DBState.db.characters[selectedChar]
     nowChatroom.lastInteraction = Date.now()
     selectedChat = nowChatroom.chatPage
+    // The indices above address DBState.db for the rest of this send. A save
+    // conflict rebase may replace the database (and reorder characters) while
+    // streaming, so re-resolve them by id when that happens; the listener is
+    // dropped with the generation entry.
+    {
+        const sendChaId = nowChatroom.chaId
+        const sendChatId = nowChatroom.chats?.[selectedChat]?.id
+        onDatabaseRebased(genKey, () => {
+            const chars = DBState.db.characters ?? []
+            const charIdx = chars.findIndex((c) => c?.chaId === sendChaId)
+            if (charIdx === -1) {
+                // Deactivated on another device mid-generation. The rebase
+                // aborts such generations and waits for them to end BEFORE
+                // swapping the database (globalApi), so this branch is only
+                // reached if that wait timed out; abort again as a last
+                // resort and leave the indices (the old target object is
+                // gone either way).
+                abortGeneration(genKey)
+                return
+            }
+            selectedChar = charIdx
+            const chatIdx = sendChatId ? (chars[charIdx].chats ?? []).findIndex((c) => c?.id === sendChatId) : -1
+            if (chatIdx !== -1) selectedChat = chatIdx
+        })
+    }
     // Block send if chat is still a placeholder (hydration not complete)
     if (nowChatroom.chats[nowChatroom.chatPage]?._placeholder) {
         alertError('Chat is still loading. Please wait a moment.')
-        endGeneration(genKey)
+        endGeneration(genKey, { generationId })
         if (realChatId) clearPendingSend(realChatId)
         return false
     }
@@ -313,8 +348,12 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
 
+    // The classic model the main request goes to (a slot-pinned legacy model
+    // included); the global db.aiModel when the main slot is a ModelPreset, as
+    // before. Drives the classic prompt-shaping checks below.
+    const mainModel = resolveClassicModelId(nowChatroom.chats[selectedChat], 'model') ?? DBState.db.aiModel
     let caculatedChatTokens = 0
-    if(DBState.db.aiModel.startsWith('gpt')){
+    if(mainModel.startsWith('gpt')){
         caculatedChatTokens += 5
     }
     else{
@@ -329,7 +368,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     await hydrateAssetListsForCbs(currentChar, promptCbsSources(currentChar, nowChatroom.chats[selectedChat]))
 
     let chatAdditonalTokens = arg.chatAdditonalTokens ?? caculatedChatTokens
-    const tokenizer = new ChatTokenizer(chatAdditonalTokens, DBState.db.aiModel.startsWith('gpt') ? 'noName' : 'name')
+    const tokenizer = new ChatTokenizer(chatAdditonalTokens, mainModel.startsWith('gpt') ? 'noName' : 'name', mainModel)
     let currentChat = runCurrentChatFunction(nowChatroom.chats[selectedChat])
     nowChatroom.chats[selectedChat] = currentChat
     let maxContextTokens = DBState.db.maxContext
@@ -852,7 +891,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     let chats:OpenAIChat[] = examples
 
-    if(!DBState.db.aiModel.startsWith('novelai') && !DBState.db?.promptSettings?.trimStartNewChat){
+    if(!mainModel.startsWith('novelai') && !DBState.db?.promptSettings?.trimStartNewChat){
         chats.push({
             role: 'system',
             content: '[Start a new chat]',
@@ -908,7 +947,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         ms = makeMs(currentChat)
         currentTokens += triggerResult.tokens
         if(triggerResult.stopSending){
-            endGeneration(genKey)
+            endGeneration(genKey, { generationId })
             if (realChatId) clearPendingSend(realChatId)
             return false
         }
@@ -957,7 +996,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
 
         let multimodal:MultiModal[] = []
-        const modelinfo = getModelInfo(DBState.db.aiModel)
+        const modelinfo = getModelInfo(mainModel)
         if(inlays.length > 0){
             for(const inlay of inlays){
                 const inlayName = inlay.replace('{{inlayed::', '').replace('{{inlay::', '').replace('}}', '').replace('{{inlayeddata::', '')
@@ -1201,7 +1240,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     //continue chat model
-    if(arg.continue && (DBState.db.aiModel.startsWith('claude') || DBState.db.aiModel.startsWith('gpt') || DBState.db.aiModel.startsWith('openrouter') || DBState.db.aiModel.startsWith('reverse_proxy'))){
+    if(arg.continue && (mainModel.startsWith('claude') || mainModel.startsWith('gpt') || mainModel.startsWith('openrouter') || mainModel.startsWith('reverse_proxy'))){
         unformated.postEverything.push({
             role: 'system',
             content: '[Continue the last response]'
@@ -1213,7 +1252,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0)){
                 continue
             }
-            if(!(DBState.db.aiModel.startsWith('gpt') || DBState.db.aiModel.startsWith('claude') || DBState.db.aiModel === 'openrouter' || DBState.db.aiModel === 'reverse_proxy')){
+            if(!(mainModel.startsWith('gpt') || mainModel.startsWith('claude') || mainModel === 'openrouter' || mainModel === 'reverse_proxy')){
                 formated.push(chat)
                 continue
             }
@@ -1539,6 +1578,14 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         return true
     }
 
+    // Stopped while an earlier stage was still running (possibly force-released
+    // by stopGeneration): do not fire the main request for a dead send.
+    // (Cast keeps TS from narrowing the post-request check below to `false`.)
+    if((abortSignal as AbortSignal).aborted){
+        if (realChatId) clearPendingSend(realChatId)
+        return false
+    }
+
     const req = await requestChatData({
         formated: formated,
         biasString: biases,
@@ -1733,16 +1780,22 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                 if(streamingFlushError !== null){
                     throw streamingFlushError
                 }
-                if(deferStreamingPostProcessing && receivedStreamingResult){
+                // A user Stop still post-processes the partial reply as before;
+                // only skip when the target message no longer exists (the
+                // character was deactivated elsewhere during a rebase).
+                if(deferStreamingPostProcessing && receivedStreamingResult && DBState.db.characters[selectedChar]?.chats?.[selectedChat]?.message?.[msgIndex]){
                     let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
                     DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
                     emoChanged = result2.emoChanged
                 }
             }
             finally {
-                DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = false
-                DBState.db.characters[selectedChar].chats[selectedChat].activeStreamingDisplayOptimizationMode = undefined
-                DBState.db.characters[selectedChar].reloadKeys += 1
+                const target = DBState.db.characters[selectedChar]
+                if(target?.chats?.[selectedChat]){
+                    target.chats[selectedChat].isStreaming = false
+                    target.chats[selectedChat].activeStreamingDisplayOptimizationMode = undefined
+                    target.reloadKeys += 1
+                }
                 void reader.cancel().catch(() => {})
             }
         }
@@ -1886,7 +1939,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     if(needsAutoContinue){
-        endGeneration(genKey, { keepPendingAbort: true })
+        endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await sendChat(chatProcessIndex, {
             responseStartedAt,
             chatAdditonalTokens: arg.chatAdditonalTokens,
@@ -1898,14 +1951,17 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     const igp = risuChatParser(DBState.db.igpPrompt ?? "")
 
-    if(igp){
+    // Stop can land while the output triggers above were still running.
+    if(igp && !abortSignal.aborted){
         const igpFormated = parseChatML(igp)
         const rq = await requestChatData({
             formated: igpFormated,
             bias: {}
         },'emotion', abortSignal)
 
-        DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+        if(!abortSignal.aborted){
+            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+        }
     }
 
     stageTimings.stage3Duration = Date.now() - stageTimings.stage3Start
@@ -1931,7 +1987,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
         }
         
-        endGeneration(genKey, { keepPendingAbort: true })
+        endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await sendChat(chatProcessIndex, {
             responseStartedAt,
             signal: abortSignal

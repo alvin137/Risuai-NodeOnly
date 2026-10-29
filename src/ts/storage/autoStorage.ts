@@ -49,9 +49,9 @@ export class AutoStorage{
         return this.realStorage.getSessionId()
     }
 
-    async exportBackup(opts?: ExportBackupOptions) {
+    async downloadBackupExport(opts?: ExportBackupOptions) {
         await this.Init()
-        return this.realStorage.exportBackup(opts)
+        return this.realStorage.downloadBackupExport(opts)
     }
 
     async settingsBackupEstimate() {
@@ -131,6 +131,14 @@ export class AutoStorage{
     async restoreServerBackup(filename: string, onProgress?: (bytes: number, totalBytes: number) => void) { await this.Init(); return this.realStorage.restoreServerBackup(filename, onProgress) }
     async deleteServerBackup(filename: string) { await this.Init(); return this.realStorage.deleteServerBackup(filename) }
     async downloadServerBackup(filename: string) { await this.Init(); return this.realStorage.downloadServerBackup(filename) }
+
+    // ── RisuAI account import ─────────────────────────────────────────────────
+    async getRisuAccountImportConfig() { await this.Init(); return this.realStorage.getRisuAccountImportConfig() }
+    async getRisuAccountImportStatus() { await this.Init(); return this.realStorage.getRisuAccountImportStatus() }
+    async prepareRisuAccountImport(token: string, id: string) { await this.Init(); return this.realStorage.prepareRisuAccountImport(token, id) }
+    async startRisuAccountDownload() { await this.Init(); return this.realStorage.startRisuAccountDownload() }
+    async cancelRisuAccountImport() { await this.Init(); return this.realStorage.cancelRisuAccountImport() }
+    async applyRisuAccountImport() { await this.Init(); return this.realStorage.applyRisuAccountImport() }
 
     // ── Save-folder migration ─────────────────────────────────────────────────
     async scanSaveFolder(folderPath?: string) { await this.Init(); return this.realStorage.scanSaveFolder(folderPath) }

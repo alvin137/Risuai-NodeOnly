@@ -11,17 +11,17 @@
     import { tick, untrack } from 'svelte';
     import Chat from "./Chat.svelte";
     import { getAdditionalChatLoadPages, getInitialChatLoadPages } from 'src/ts/chatLoadPages';
-    import { type Chat as ChatData, type Message } from "../../ts/storage/database.svelte";
+    import { type Chat as ChatData, type Message, loadTogglesFromChat } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
     import { getCharImage } from "../../ts/characters";
     import { chatProcessStage, doingChat, sendChat } from "../../ts/process/index.svelte";
-    import { abortGeneration, chatGenKey, endGeneration, generationStates, registerAbort } from "../../ts/process/generationState";
+    import { chatGenKey, endGeneration, generationStates, registerAbort, stopGeneration } from "../../ts/process/generationState";
     import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
-    import { ensureCurrentChatReady } from "../../ts/storage/chatStorage";
+    import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
     import { language } from "../../lang";
     import { isExpTranslator, translate } from "../../ts/translator/translator";
-    import { alertError, alertWait, notifySuccess, notifyError, notifyInfo } from "../../ts/alert";
+    import { alertConfirm, alertError, alertWait, notifySuccess, notifyError, notifyInfo, notifyWarning } from "../../ts/alert";
     import { playNotificationSound } from '../../ts/notificationSound'
 import { isMobile } from 'src/ts/platform'
     import { processScript } from "src/ts/process/scripts";
@@ -71,6 +71,7 @@ import { isMobile } from 'src/ts/platform'
     let loadPages = $state(getInitialChatLoadPages(DBState.db))
     let doingChatInputTranslate = false
     let lastBlockedSendToastAt = 0
+    const BLOCKED_SEND_STOP_OFFER_MS = 180_000
     let toggleStickers:boolean = $state(false)
     let fileInput:string[] = $state([])
     let showNewMessageButton = $state(false)
@@ -162,6 +163,18 @@ import { isMobile } from 'src/ts/platform'
         if (!chat) return null
         if (!chat._placeholder) return chat
         return await ensureCurrentChatReady(char.chats, char.chatPage, char.chaId)
+    }
+
+    // The load that failed never applied this chat's saved toggles (the
+    // select/change paths do that only on success), so apply them here.
+    async function retryChatLoad() {
+        const char = DBState.db.characters[$selectedCharID]
+        const chatId = char?.chats[char.chatPage]?.id
+        const hydrated = await ensureActiveChatReady().catch(() => null)
+        const now = DBState.db.characters[$selectedCharID]
+        if (hydrated && now?.chaId === char?.chaId && now?.chats[now.chatPage]?.id === chatId) {
+            loadTogglesFromChat(hydrated)
+        }
     }
 
     function scrollToBottom() {
@@ -341,12 +354,25 @@ import { isMobile } from 'src/ts/platform'
             // skipped while a modal is up: notifyInfo clears transitional
             // alerts, which would dismiss an unrelated alertWait.
             const now = Date.now()
-            if($alertStore.type === 'none' && now - lastBlockedSendToastAt > 1000){
-                lastBlockedSendToastAt = now
-                notifyInfo($generationStates.has(currentChatGenKey())
-                    ? language.errors.chatStillGenerating
-                    : language.errors.otherChatGenerating)
+            if($alertStore.type !== 'none' || now - lastBlockedSendToastAt <= 1000){
+                return
             }
+            lastBlockedSendToastAt = now
+            if($generationStates.has(currentChatGenKey())){
+                notifyInfo(language.errors.chatStillGenerating)
+                return
+            }
+            // The lock is held by another chat, whose Stop button is not on
+            // screen. Once it has run for a while it may be stuck (#85):
+            // offer to stop it from here instead of forcing a reload.
+            const holder = [...$generationStates.entries()].find(([, entry]) => entry.kind === 'live')
+            if(holder && now - holder[1].startedAt > BLOCKED_SEND_STOP_OFFER_MS){
+                if(await alertConfirm(language.errors.otherChatGenerationStopConfirm)){
+                    stopGeneration(holder[0], { onForceReleased: onGenerationForceReleased })
+                }
+                return
+            }
+            notifyInfo(language.errors.otherChatGenerating)
             return
         }
 
@@ -596,7 +622,11 @@ import { isMobile } from 'src/ts/platform'
             console.error(error)
             alertError(error)
         }
-        endGeneration(genKey)
+        // Owner-scoped: after a forced release (stopGeneration) this send may
+        // conclude long after a newer send took the chat; leave that one alone.
+        if(!endGeneration(genKey, { controller: abortController })){
+            return generated
+        }
         // Send concluded on THIS client (success, failure or abort alike) —
         // drop the resumable-send tombstone so no later boot re-runs it.
         clearPendingSend(genKey)
@@ -640,8 +670,9 @@ import { isMobile } from 'src/ts/platform'
         } catch (error) {
             console.error(error)
         }
-        endGeneration(chatId)
-        clearPendingSend(chatId)
+        if(endGeneration(chatId, { controller: abortController })){
+            clearPendingSend(chatId)
+        }
     }
 
     // One-shot via takeResumable; the timeout escapes the effect before the
@@ -656,7 +687,15 @@ import { isMobile } from 'src/ts/platform'
     })
 
     function abortChat(){
-        abortGeneration(currentChatGenKey())
+        stopGeneration(currentChatGenKey(), { onForceReleased: onGenerationForceReleased })
+    }
+
+    // Stop was pressed but the generation never wound down (#85): its entry
+    // was dropped so sending works again. The stuck send is over for the
+    // user, so its resumable tombstone goes too.
+    function onGenerationForceReleased(chatKey: string){
+        clearPendingSend(chatKey)
+        notifyWarning(language.errors.generationForceReleased)
     }
 
     let { userIconPortrait, currentUsername, userIcon } = $derived.by(() => {
@@ -754,27 +793,48 @@ import { isMobile } from 'src/ts/platform'
             // multiline until the input is fully cleared. Reflow is therefore a
             // one-way latch (cleared only on empty), so the layout toggle can never
             // feed back into the width measurement and flip-flop 1↔2 lines.
+            // Locals instead of re-reading the state just written: a state the
+            // effect read and then changed makes it run (and measure) again.
+            let isMultiline = multiline
+            let inlineHeight: number | undefined
             if(messageInput === ''){
-                multiline = false
-            } else if(!multiline && measureHeightAt(ref) > 50){
-                multiline = true
+                isMultiline = false
+            } else if(!isMultiline){
+                inlineHeight = measureHeightAt(ref)
+                if(inlineHeight > 50) isMultiline = true
             }
-            // Height for the width that will actually be shown.
-            const sh = measureHeightAt(multiline ? "100%" : ref)
+            multiline = isMultiline
+            // Height for the width that will actually be shown; a composer that
+            // stays inline already measured it above.
+            const sh = isMultiline ? measureHeightAt("100%") : (inlineHeight ?? measureHeightAt(ref))
             // Cap the composer at ~60% of the viewport; beyond that it scrolls.
             const maxH = Math.round(window.innerHeight * 0.6)
-            inputHeight = Math.min(sh, maxH) + "px"
-            inputEle.style.height = inputHeight
+            const height = Math.min(sh, maxH) + "px"
+            inputHeight = height
+            inputEle.style.height = height
             inputOverflow = sh > maxH
         }
     }
 
-    $effect.pre(() => {
-        updateInputSizeAll()
+    // Typing reaches the composer through bind:value, so this effect is the
+    // one place a keystroke measures it (an extra call in oninput measured the
+    // same text twice, translate box included). It runs after the DOM update:
+    // text set from code (a translation, an inserted sticker or file) is only
+    // in the textarea by then, and a pre-effect measured the old text.
+    $effect(() => {
+        updateInputSize()
+    });
+    // The translate box is measured after its DOM value updates, which covers
+    // both typing in it and a translation written into it.
+    $effect(() => {
+        messageInputTranslate
+        if(inputTranslateEle) untrack(() => updateInputTranslateSize())
     });
 
     async function updateInputTransateMessage(reverse: boolean) {
-        if(!DBState.db.useAutoTranslateInput){
+        // The menu toggle is hidden while Translator Language is Disabled (''),
+        // so a stale useAutoTranslateInput must not keep translating.
+        if(!DBState.db.useAutoTranslateInput || DBState.db.translator === ''){
             return
         }
         if(isExpTranslator()){
@@ -1153,7 +1213,7 @@ import { isMobile } from 'src/ts/platform'
                             }
                         }
                     }}
-                          oninput={()=>{updateInputSizeAll();updateInputTransateMessage(false)}}
+                          oninput={()=>{updateInputTransateMessage(false)}}
                           onblur={persistDraftNow}
                           style:height={inputHeight}
                 ></textarea>
@@ -1190,7 +1250,7 @@ import { isMobile } from 'src/ts/platform'
                 </div>
               </div>
             </div>
-            {#if DBState.db.useAutoTranslateInput && DBState.db.characters[$selectedCharID]?.chaId !== '§playground'}
+            {#if DBState.db.useAutoTranslateInput && DBState.db.translator !== '' && DBState.db.characters[$selectedCharID]?.chaId !== '§playground'}
                 <div class="flex items-center mt-2 mb-2">
                     <label for='messageInputTranslate' class="text-textcolor ml-4">
                         <LanguagesIcon />
@@ -1210,7 +1270,7 @@ import { isMobile } from 'src/ts/platform'
                                 e.preventDefault()
                             }
                         }}
-                              oninput={()=>{updateInputSizeAll();updateInputTransateMessage(true)}}
+                              oninput={()=>{updateInputTransateMessage(true)}}
                               placeholder={language.enterMessageForTranslateToEnglish}
                               style:height={inputTranslateHeight}
                     ></textarea>
@@ -1315,9 +1375,19 @@ import { isMobile } from 'src/ts/platform'
             {/if}
 
             {#if !currentChatReady}
-                <div class="w-full flex justify-center text-textcolor2 italic mb-12">
-                    {language.loadingChatData}
-                </div>
+                {@const loadFailure = $chatLoadFailures.get(`${currentCharacter?.chaId}/${currentChatSlot?.id}`)}
+                {#if loadFailure}
+                    <div role="alert" class="w-full flex flex-col items-center gap-2 text-textcolor2 mb-12 px-4 text-center">
+                        <span>{loadFailure === 'missing' ? language.errors.chatBodyMissing : language.errors.chatLoadFailed}</span>
+                        <Button size="sm" onclick={() => { void retryChatLoad() }}>
+                            {language.errors.chatLoadRetry}
+                        </Button>
+                    </div>
+                {:else}
+                    <div class="w-full flex justify-center text-textcolor2 italic mb-12">
+                        {language.loadingChatData}
+                    </div>
+                {/if}
             {:else}
 
             {#if chatFoldedStateMessageIndex.index !== -1}

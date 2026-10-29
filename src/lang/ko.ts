@@ -20,6 +20,9 @@ export const languageKorean = {
     unknownModel: "에러: 알수없는 모델 선택됨",
     httpError: "요청 에러:",
     noData: "올바른 파일이 아니거나 데이터가 손상됐습니다.",
+    chatBodyMissing: "서버에서 이 채팅 내용을 찾지 못했습니다. 남아 있을 수 있는 메시지를 빈 채팅으로 덮어쓰지 않도록 그대로 두었습니다. 다른 기기나 백업을 확인하세요.",
+    chatLoadFailed: "채팅을 불러오지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
+    chatLoadRetry: "다시 불러오기",
     onlyOneChat: "채팅이 하나 이상 필요합니다",
     onlyOnePreset: "프리셋이 하나 이상 필요합니다",
     noUserIcon: "유저 아이콘이 없습니다.",
@@ -44,6 +47,8 @@ export const languageKorean = {
     persistFailureAttemptedSize: "시도 크기",
     storageRequestTooLarge:
       "저장 요청이 너무 커서 실패했습니다 (HTTP 413). 서버 또는 리버스 프록시(Nginx 등)의 요청 본문 크기 제한을 확인하세요.",
+    backupEncryptedAccount:
+      "이 백업은 RisuAI 웹 버전(risuai.xyz)에서 내보낸 파일입니다. 데이터베이스가 암호화되어 있고 risuai.xyz에서만 열 수 있어 PocketRisu에서 읽을 수 없습니다. RisuAI에서 \"계정에 데이터 저장\"을 켠 뒤 설정 > 데이터 이전의 \"RisuAI 계정에서 가져오기\"를 쓰세요. 자세한 방법은 데이터 이전 가이드에 있습니다. 기존 데이터는 바뀌지 않았습니다.",
     chatGuardTitle: "채팅 데이터 보호 작동 — 안전 저장 모드로 전환됨",
     chatGuardDesc:
       "비정상적인 저장 패턴이 차단되어 안전 저장(full-write)으로 전환됐어요. 변경사항은 그 경로로 디스크에 저장됩니다. 반복되면 브라우저 콘솔 로그와 함께 제보해주세요.",
@@ -59,6 +64,10 @@ export const languageKorean = {
       "이 채팅은 아직 생성 중이에요. 완료되거나 중지한 뒤 다시 보내주세요.",
     otherChatGenerating:
       "다른 채팅에서 생성이 진행 중이에요. 그 채팅이 완료되거나 중지된 뒤 다시 보내주세요.",
+    otherChatGenerationStopConfirm:
+      "다른 채팅에서 3분 넘게 생성 중이라 멈췄을 수 있어요. 그 생성을 중지하고 여기서 보낼 수 있게 할까요?",
+    generationForceReleased:
+      "응답이 스스로 멈추지 않아 생성 상태를 강제로 정리했어요. 다시 보낼 수 있어요.",
     assetManifestConflictTitle: "다른 세션에서 에셋 목록이 변경되었습니다",
     assetManifestConflictDesc:
       "최신 에셋 페이지를 다시 불러왔습니다. 내용을 확인한 뒤 편집을 다시 시도해주세요.",
@@ -535,6 +544,8 @@ export const languageKorean = {
     inlayFilterOrphanMessage: "메시지에 없음",
     inlayScanMessages: "메시지 스캔",
     inlayScanning: "스캔 중...",
+    inlayScanFailed: "메시지 스캔에 실패해 미참조 목록을 표시하지 않습니다",
+    inlayDeleteSkippedReferenced: "다시 스캔한 결과 참조가 확인된 {count}개는 삭제에서 제외했습니다",
     inlayScanDone: "{count}개 메시지 스캔 완료",
   },
   confirm: "확인",
@@ -606,6 +617,33 @@ export const languageKorean = {
   chatLoadInitialPages: "채팅 초기 로딩 개수",
   chatLoadAdditionalPages: "채팅 추가 로딩 개수",
   removeCharacter: "캐릭터 삭제",
+  deactivateCharacter: "캐릭터 비활성화",
+  deactivateCharacterConfirm: (name: string) =>
+    `"${name}" 캐릭터와 채팅을 비활성화합니다.\n\n사용하지 않는 캐릭터를 비활성화하면 로딩과 저장이 가벼워져 성능 개선에 도움이 됩니다. 목록에는 남지만 열 수 없고, 플러그인이나 스크립트, 검색, 데이터셋 내보내기에서는 삭제된 것처럼 보입니다. 데이터는 서버에 보관되며 언제든 다시 활성화할 수 있습니다.\n\n비활성화할까요?`,
+  deactivateCharacterDone: "캐릭터를 비활성화했습니다.",
+  deactivateCharacterLostChats: (name: string, count: number, list: string) =>
+      `"${name}"의 채팅 ${count}개는 서버에도 이 브라우저에도 내용이 없어 열면 빈 채팅으로 보입니다.\n\n${list}\n\n이 채팅들은 빈 채팅으로 보관됩니다. 비활성화할까요?`,
+  deactivateCharacterFailed: "비활성화에 실패했습니다: ",
+  archiveSavePending: "비활성화했지만 아직 서버에 저장하지 못했습니다. 자동으로 다시 저장을 시도합니다.",
+  bulkArchiveBusy: "이미 여러 캐릭터를 처리하는 중입니다. 끝난 뒤 다시 시도하세요.",
+  bulkArchiveProgress: (done: number, total: number, trash: boolean) =>
+    `${trash ? "휴지통으로 옮기는 중" : "비활성화하는 중"}… ${done}/${total}`,
+  bulkArchiveDone: (count: number, trash: boolean) =>
+    trash ? `캐릭터 ${count}개를 휴지통으로 옮겼습니다.` : `캐릭터 ${count}개를 비활성화했습니다.`,
+  bulkArchiveFailed: (done: number, failed: number, list: string) =>
+    `${done}개는 처리했고 ${failed}개는 실패했습니다. 실패한 캐릭터는 그대로 남아 있습니다.\n\n${list}`,
+  bulkArchiveStopped: "변경사항을 서버에 저장하지 못해 나머지 캐릭터는 처리하지 않았습니다. 이미 처리한 캐릭터는 자동으로 다시 저장을 시도합니다.",
+  bulkDeactivateLostChats: (count: number, list: string) =>
+    `캐릭터 ${count}개에 서버에도 이 브라우저에도 내용이 없는 채팅이 있습니다. 열면 빈 채팅으로 보이는 채팅입니다.\n\n${list}\n\n이 채팅들은 빈 채팅으로 보관됩니다. 이 캐릭터들도 비활성화할까요?`,
+  archiveSaveFailed: "최근 변경사항을 서버에 저장하지 못해, 변경사항을 지키기 위해 중단했습니다. 잠시 후 다시 시도하세요.",
+  rebaseSkippedArchived: (names: string) =>
+    `"${names}" 캐릭터가 다른 기기에서 비활성화되어 이 기기의 저장되지 않은 변경을 반영하지 못했습니다.`,
+  activateCharacterConfirm: (name: string) => `"${name}" 캐릭터가 비활성화되어 있습니다. 활성화할까요?`,
+  activateCharacterMissing: "보관된 캐릭터 데이터를 찾을 수 없어 활성화할 수 없습니다. 서버 로그와 스토리지 대시보드를 확인하세요.",
+  activateCharacterFailed: "활성화에 실패했습니다: ",
+  activateCharacterAlreadyActive: "서버에서 이 캐릭터가 이미 활성 상태입니다. 페이지를 새로고침하세요.",
+  activateCharacterRemoveStub: "이 캐릭터를 목록에서 제거할까요? (다른 데이터는 삭제되지 않습니다)",
+  deactivatedBadge: "비활성화",
   exportCharacter: "캐릭터 엑스포트",
   characterPackage: "캐릭터 패키지",
   characterPackageExport: "패키지 내보내기",
@@ -831,6 +869,8 @@ export const languageKorean = {
   presetImported: "프리셋을 불러왔습니다",
   presetDeleted: "프리셋을 삭제했습니다",
   presetDeleteConfirm: "이 프리셋을 삭제하시겠습니까?",
+  recoveredPresetName: "복구된 프리셋",
+  recoveredPresetNotice: "선택된 프롬프트 프리셋을 찾을 수 없어 현재 설정을 '복구된 프리셋'으로 저장했습니다.",
   iconRemove: "아이콘 삭제",
   otherBots: "기타 봇",
   user: "유저",
@@ -991,6 +1031,14 @@ export const languageKorean = {
   ifRandom: "만약 랜덤",
   ifValue: "값이 다음과 같다면",
   hideRealm: "RisuRealm 접힘으로 시작",
+  blockRealmCreator: "제작자 차단",
+  blockRealmCreatorConfirm: "{{creator}} 제작자의 모든 RisuRealm 콘텐츠를 차단할까요?",
+  realmCreatorBlocked: "차단한 RisuRealm 제작자의 콘텐츠이므로 이용할 수 없습니다.",
+  realmCreatorBlockedSuccess: "제작자를 차단했습니다.",
+  manageBlockedRealmCreators: "차단한 제작자 관리",
+  blockedRealmCreators: "차단한 RisuRealm 제작자",
+  noBlockedRealmCreators: "차단한 RisuRealm 제작자가 없습니다.",
+  unblockRealmCreator: "차단 해제",
   hideAllImages: "모든 이미지 숨기기",
   hideMessagePageCount: "메세지 페이지 숫자 숨기기",
   popularityLevel: "{} 인기도",
@@ -1146,6 +1194,13 @@ export const languageKorean = {
     "현재 탭이 비활성화되었습니다. OK를 누르면 탭이 다시 활성화됩니다.",
   sessionHandoffReload:
     "다른 기기에서 사용되어 최신 상태로 새로고침했어요.",
+  sessionUnsavedTitle: "다른 곳에서 저장 권한을 가져갔어요",
+  sessionUnsavedDetail:
+    "이 탭의 저장은 멈췄고, 아직 서버에 저장되지 않은 편집이 있어요. 새로고침하면 그 편집은 사라지고 최신 상태를 불러옵니다. 먼저 미저장 편집을 JSON 파일로 내려받아 두면 필요한 내용을 직접 옮겨 적을 수 있어요.",
+  sessionUnsavedDownload: "미저장 편집 내려받기",
+  sessionUnsavedReload: "편집을 버리고 새로고침",
+  sessionUnsavedPaused: "이 탭의 저장은 멈춘 상태예요. 편집 내용을 옮긴 뒤 새로고침하세요.",
+  backupBrowserDownloadStarted: "브라우저 다운로드로 백업을 받기 시작했어요. 진행 상황과 완료는 브라우저의 다운로드 목록에서 확인하세요.",
   addCharacter: "캐릭터 추가",
   importFromRealm: "RisuRealm에서 고르기",
   importFromRealmDesc:
@@ -1173,7 +1228,7 @@ export const languageKorean = {
   list: "리스트",
   trash: "휴지통",
   trashDesc:
-    "삭제된 캐릭터는 휴지통에 보관됩니다. 복구하거나 영구 삭제할 수 있습니다. 3일 후에는 자동으로 영구 삭제됩니다.",
+    "휴지통의 캐릭터는 비활성화 상태로 서버에 보관되어 성능에 영향을 주지 않습니다. 자동으로 삭제되지 않으며, 언제든 복원하거나 영구 삭제할 수 있습니다.",
   shareExport: "공유/엑스포트",
   risupresetDesc:
     "Risupreset 포맷은 포맷을 공유하기 위한 PocketRisu 전용 포맷입니다.",
@@ -1569,6 +1624,13 @@ export const languageKorean = {
   modelPresetBindingSubUnset:
     "이 채팅에 바인딩된 보조 모델 프리셋이 없습니다. 전송하려면 바인딩하세요.",
   modelPresetBindingTitle: "모델/보조 모델 프리셋 바인딩",
+  modelBindingTitle: "모델 바인딩",
+  modelSlotLegacySection: "레거시 모델",
+  modelSlotLegacyGlobal: "레거시 · 전역 설정 따름",
+  modelSlotLegacyGlobalShort: "전역 설정 따름",
+  modelSlotPresetSection: "모델 프리셋",
+  modelSlotLegacyBadge: "레거시",
+  modelSlotLegacyGlobalHint: "전역 레거시 모델 (프롬프트 프리셋을 바꾸면 같이 바뀜):",
   useModelPresetBindingToggle: "모델 프리셋 바인딩 사용하기",
   modelPresetConfigure: "모델 프리셋 설정하기",
   modelPresetSetDefaultConfirm:
@@ -1714,7 +1776,7 @@ export const languageKorean = {
   claude1HourCaching: "Claude 1시간 캐싱",
   folderNameInput: "새 폴더 이름을 입력해주세요",
   folderRemoveLengthError: "폴더를 제거하려면 폴더가 비어 있어야 합니다.",
-  personaNote: "페르소나 노트",
+  personaNotePlaceholder: "이 페르소나를 구분할 고유 식별자를 입력하세요. 예: \"헌터 페르소나\"",
   personaDuplicate: "복제",
   mcpAccessPrompt:
     '{{tool}}이(가) "{{action}}"을(를) 시도하고 있습니다. 허용하시겠습니까?',
@@ -1857,7 +1919,6 @@ export const languageKorean = {
   serverBackupDownload: "다운로드",
   serverBackupDelete: "삭제",
   serverBackupRestoring: "서버 백업에서 복원 중...",
-  serverBackupDownloading: "백업 다운로드 중...",
   serverBackupDeleteConfirm: (filename: string) =>
     `"${filename}" 백업을 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.`,
   serverBackupDeleteSuccess: "백업이 삭제되었습니다.",
@@ -1893,6 +1954,9 @@ export const languageKorean = {
     cancel: "취소",
   },
   hamburgerButtonBottom: "메뉴 버튼을 사이드바 하단으로 이동",
+  keepSessionAlive: "세션 유지",
+  keepSessionAlivePip: "PIP 사용",
+  keepSessionAliveSound: "소리 사용",
   hideLeftBarCollapseButton: "메뉴바 접기 버튼 숨기기",
   toggleBindingLabel: "토글 바인딩",
   togglePinToChat: "채팅에 토글 바인드",
@@ -2048,6 +2112,14 @@ export const languageKorean = {
   httpInsecureWarningBody:
     "플러그인 등 일부 기능이 동작하지 않을 수 있습니다. 원격 접속 기능을 사용하면 HTTPS로 연결할 수 있습니다.",
   httpInsecureOpenRemoteAccess: "설정 열기",
+  transferSizeWarningTitle: "전송 데이터 용량이 권장 크기를 넘었습니다",
+  transferSizeWarningBody:
+    "현재 약 {{size}}로, 원격 접속 시 저장이 실패할 수 있습니다. 사용하지 않는 캐릭터를 비활성화하면 전송 데이터 용량이 줄어듭니다.",
+  transferSizeOpenCharacterManager: "캐릭터 관리",
+  transferSizeDismiss: "이번 세션에서 숨기기",
+  transferSizeWarningToggle: "권장 크기를 넘으면 메인 화면에 경고 표시",
+  transferSizeWarningToggleDesc:
+    "업로드 크기 제한이 없는 방식으로 접속한다면 꺼도 됩니다. Cloudflare를 거치면(Quick Tunnel, 프록시를 켠 자체 도메인 포함) 100 MB 제한이 있으니 켜 두세요.",
 
   // 시스템 페이지
   system: "시스템",
@@ -2083,8 +2155,8 @@ export const languageKorean = {
   pluginStorageBackendSaveDesc: "세이브 파일에 저장 · 세이브와 함께 이동",
   pluginStorageBackendLocal: "로컬",
   pluginStorageBackendLocalDesc: "localStorage 기반 · 문자열만 · 기기 로컬",
-  pluginStorageBackendIdb: "기기 DB",
-  pluginStorageBackendIdbDesc: "IndexedDB 기반 · JSON 지원 · 기기 로컬",
+  pluginStorageBackendIdb: "서버 저장소",
+  pluginStorageBackendIdbDesc: "서버에 저장 · JSON·바이너리 지원 · 세이브 백업에 미포함",
   pluginStorageSearchKey: "키 검색...",
   pluginStorageSearchValue: "값 검색...",
   pluginStorageRefresh: "새로고침",
@@ -2095,6 +2167,9 @@ export const languageKorean = {
   pluginStorageFormatJson: "JSON 정렬",
   pluginStorageMetaType: "타입",
   pluginStorageMetaSize: "크기",
+  pluginStorageMetaBinarySize: "바이너리 데이터 크기",
+  pluginStorageMetaMime: "MIME 타입",
+  pluginStorageMetaFileName: "파일명",
   pluginStorageMetaChars: "문자 수",
   pluginStorageOwner: "출처(추정)",
   pluginStorageOwnerUnknown: "미상",
@@ -2240,6 +2315,10 @@ export const languageKorean = {
   storageRowKvDatabase: "database.bin (활성)",
   storageRowKvDatabaseDesc:
     "risuai.db 내부에 있는 단일 BLOB 행. 캐릭터 메타·채팅·설정이 통째로 들어갑니다. 2 GB 단일 BLOB 한계의 적용 대상.",
+  storageRowTransferSize: "전송 데이터 용량 (채팅 제외)",
+  storageRowTransferSizeLimit: "권장 {{limit}} 이하",
+  storageRowTransferSizeDesc:
+    "저장할 때 서버로 보내는 데이터의 크기입니다 (이 기기에서 마지막 저장 기준). 권장 크기를 넘으면 원격 접속 시 저장이 실패할 수 있으니, 사용하지 않는 캐릭터를 비활성화해 전송 데이터 용량을 줄이세요.",
   storageRowKvDbBackups: "DB 백업 (인프로세스)",
   storageRowKvDbBackupsDesc:
     "risuai.db 내부에 자동으로 보관되는 database.bin 스냅샷. 약 500 MB 한도로 자동 로테이션.",
@@ -2253,6 +2332,9 @@ export const languageKorean = {
     "캐릭터별 원격 동기화 캐시 (remotes/{chaId}.local.bin).",
   storageRowKvColdStorage: "콜드 스토리지",
   storageRowKvColdStorageDesc: "레거시·휴면 저장 영역. 보통 비어 있습니다.",
+  storageRowKvArchive: "비활성화 캐릭터",
+  storageRowKvArchiveDesc:
+    "비활성화한 캐릭터의 본문(채팅·에셋 목록 포함)과 색인. 활성화해도 자동으로 지워지지 않으며, 백업 내보내기에는 항상 완전한 캐릭터로 포함됩니다.",
   storageRowKvUncategorized: "기타 데이터",
   storageRowKvUncategorizedDesc:
     "위 분류에 들어가지 않는 키. 마이그레이션 잔여물이나 임시 항목 등이 여기 잡힙니다.",
@@ -2318,6 +2400,20 @@ export const languageKorean = {
   storageOrphanAutoCleanDesc:
     "앱을 열 때마다 고아 미디어를 자동으로 지웁니다. 기본은 꺼짐 — 아직 알려지지 않은 참조까지 지울 수 있어 수동 정리를 권장합니다.",
 
+  storageSaveMetrics: "저장 성능",
+  storageSaveMetricsHeader: (n: number) => `이 탭의 최근 ${n}회`,
+  storageSaveMetricsDesc:
+    "이 탭에서 최근 저장에 걸린 시간입니다. 저장이 느리거나 자주 실패하면 '진단 복사' 내용을 제보에 함께 붙여 주세요. 경로·이름·내용은 들어가지 않습니다.",
+  storageSaveMetricsEmpty: "아직 저장 기록이 없습니다. 편집하면 여기에 쌓입니다.",
+  storageSaveMetricsCounts: "저장 방식",
+  storageSaveMetricsCountsValue: (patch: number, full: number, retry: number, error: number) =>
+    `부분 ${patch} · 전체 ${full} · 재시도 ${retry} · 실패 ${error}`,
+  storageSaveMetricsTime: "저장 시간 (중앙값 / 상위 10%)",
+  storageSaveMetricsServer: "서버 처리 (중앙값)",
+  storageSaveMetricsQueue: "서버 대기열 대기 (중앙값)",
+  storageSaveMetricsPersist: "마지막 디스크 기록",
+  storageSaveMetricsCopy: "진단 복사",
+
   storageWalCleanup: "WAL 수동 정리",
   storageWalCleanupHeader: (walSize: number) =>
     `현재 WAL ${(walSize / 1024 / 1024).toFixed(1)} MB`,
@@ -2359,6 +2455,17 @@ export const languageKorean = {
   storageCharactersChat: "채팅",
   storageCharactersTrashed: "휴지통",
   storageCharactersGoTo: "이 캐릭터로 이동",
+  storageCharactersDeactivated: "비활성화",
+  storageArchiveOrphanHeader: (count: number, size: number) =>
+    `참조되지 않는 비활성화 데이터: ${count}개, ${(size / 1024 / 1024).toFixed(1)} MB`,
+  storageArchiveOrphanDesc:
+    "다시 활성화했거나 삭제·백업 복원으로 목록에서 빠진 캐릭터의 보관 데이터입니다. 스냅샷 복원에 대비해 자동으로 지우지 않습니다.",
+  storageArchiveOrphanPurge: "보관 데이터 정리",
+  storageArchiveOrphanConfirm: (count: number, size: number) =>
+    `참조되지 않는 비활성화 데이터 ${count}개(${(size / 1024 / 1024).toFixed(1)} MB)를 삭제할까요? 이 데이터를 가리키는 옛 스냅샷은 복원 후 해당 캐릭터를 열 수 없게 됩니다. 되돌릴 수 없습니다.`,
+  storageArchiveOrphanDone: (count: number, size: number) =>
+    `비활성화 데이터 ${count}개(${(size / 1024 / 1024).toFixed(1)} MB)를 정리했습니다.`,
+  storageCharactersDeactivatedMissing: "비활성화 · 데이터 없음",
   storageCharactersOrphan: (count: number, size: number) =>
     `고아 미디어 (어떤 캐릭터도 참조하지 않음): ${count}개, ${(size / 1024 / 1024).toFixed(1)} MB`,
   storageCharactersEmpty: "캐릭터 없음",
@@ -2393,6 +2500,95 @@ export const languageKorean = {
   migrationSaveFolderDesc:
     "이전에 사용하던 노드리스/RisuAI 인스턴스의 save 폴더를 PocketRisu로 가져올 때 사용합니다.",
   migrationLoadUpstreamBackup: "원본 리스 로컬 백업 불러오기",
+  risuAccountImport: "RisuAI 계정에서 가져오기",
+  risuAccountImportDesc:
+    "risuai.xyz에서 \"계정에 데이터 저장\"을 켜 두었다면, 계정의 캐릭터, 채팅, 설정, 이미지를 이 서버로 옮겨 옵니다. 웹 버전 백업 파일이 열리지 않을 때 쓰세요.",
+  risuAccountLogin: "RisuAI 로그인",
+  risuAccountLoginTitle: "RisuAI 계정 로그인",
+  risuAccountLoginDesc:
+    "아이디와 비밀번호는 RisuAI로만 전송됩니다. 돌려받은 로그인 토큰은 가져오기가 끝날 때까지 이 서버 메모리에만 있고 저장되지 않습니다.",
+  risuAccountChecking: "계정 데이터를 확인하는 중…",
+  risuAccountCheckingRemotes: (n: number) =>
+    `계정 데이터를 확인하는 중… (캐릭터 ${n.toLocaleString()}개 읽음)`,
+  risuAccountSummaryCharacters: (n: number) => `캐릭터 ${n.toLocaleString()}개`,
+  risuAccountSummaryChats: (n: number) => `채팅 ${n.toLocaleString()}개`,
+  risuAccountSummaryAssets: (n: number, staged: number) =>
+    `이미지 ${n.toLocaleString()}장${staged > 0 ? ` (이미 받음 ${staged.toLocaleString()}장)` : ""}`,
+  risuAccountSummaryCold: (n: number) => `보관된 항목 ${n.toLocaleString()}개`,
+  risuAccountEstimate: (time: string) => `예상 시간 약 ${time}`,
+  risuAccountMinutes: (n: number) => `${n.toLocaleString()}분`,
+  risuAccountHours: (h: number, m: number) => `${h.toLocaleString()}시간 ${m}분`,
+  risuAccountUnresolvedRemotes: (n: number) =>
+    `캐릭터 ${n.toLocaleString()}개는 계정에 내용이 없어 가져올 수 없습니다. RisuAI 데스크톱 앱에서 저장한 캐릭터라면 그 앱에서 일반 백업으로 옮기세요.`,
+  risuAccountSkipped: (n: number) =>
+    `이름이 올바르지 않은 항목 ${n.toLocaleString()}개는 건너뜁니다.`,
+  risuAccountDamaged: (n: number, names: string) =>
+    `계정 데이터 중 손상되어 읽을 수 없는 항목 ${n.toLocaleString()}개가 있습니다 (${names}). 바꿀 때 이 항목은 빠집니다.`,
+  risuAccountStartWarn:
+    "가져오기를 시작하면 끝날 때까지 PocketRisu를 쓸 수 없고, 끝나면 이 서버의 모든 데이터가 계정 데이터로 바뀝니다.",
+  risuAccountSnapshotNote:
+    "계정 데이터는 방금 로그인한 시점 기준입니다. 받는 동안 RisuAI 웹에서 한 채팅은 들어오지 않습니다.",
+  risuAccountInlayNote:
+    "채팅에 넣은 이미지(인레이)는 브라우저에만 저장돼 있어 가져오지 않습니다.",
+  risuAccountStart: "가져오기 시작",
+  risuAccountConfirm1Title: "지금 데이터를 계정 데이터로 바꿉니다",
+  risuAccountConfirm1: (time: string) =>
+    `이 서버의 캐릭터, 채팅, 설정, 이미지가 모두 RisuAI 계정 데이터로 바뀝니다. 다 받는 동안(약 ${time}) PocketRisu를 쓸 수 없습니다.`,
+  risuAccountContinue: "계속",
+  risuAccountConfirm2Title: "정말 바꿀까요?",
+  risuAccountConfirm2:
+    "되돌리려면 교체 직전에 남는 데이터베이스 스냅샷을 불러와야 합니다. 이미지는 스냅샷에 남지 않으니, 필요하면 먼저 백업하세요.",
+  risuAccountConfirmStart: "데이터 바꾸고 시작",
+  risuAccountSaveFailed: "저장하지 못한 변경이 있어 가져오기를 시작하지 않았습니다. 잠시 뒤 다시 시도하세요.",
+  risuAccountScreenTitle: "RisuAI 계정에서 가져오는 중",
+  risuAccountScreenDesc: "끝나면 데이터가 계정 데이터로 바뀌고 자동으로 새로고침됩니다.",
+  risuAccountStepCheck: "계정 데이터 확인",
+  risuAccountStepCold: "보관된 항목",
+  risuAccountStepAssets: "이미지",
+  risuAccountStepApply: "데이터 교체",
+  risuAccountRemaining: (time: string) => `남은 시간 약 ${time}`,
+  risuAccountScreenNote:
+    "이 창을 닫아도 서버가 계속 받습니다. 다른 기기에서 열어도 이 화면이 보입니다. RisuAI 서버에 부담을 주지 않도록 1초에 하나씩 받습니다.",
+  risuAccountCancel: "가져오기 취소",
+  risuAccountCancelConfirm: "가져오기를 취소할까요? 받은 파일은 지워지고, 지금 데이터는 그대로 남습니다.",
+  risuAccountPaused: "RisuAI 서버에 연결하지 못해 멈췄습니다. 잠시 뒤 다시 시도하세요.",
+  risuAccountKeptFiles: "받은 파일은 그대로 있습니다.",
+  risuAccountRetry: "다시 시도",
+  risuAccountNeedsLogin:
+    "RisuAI 로그인이 만료됐습니다. 다시 로그인하면 이어서 받습니다. 이미 받은 파일은 다시 받지 않습니다.",
+  risuAccountRelogin: "다시 로그인",
+  risuAccountInterruptedTitle: "멈춘 가져오기가 있습니다",
+  risuAccountInterrupted:
+    "서버가 다시 시작돼 가져오기가 멈췄습니다. 같은 계정으로 다시 로그인하면 남은 것만 받고 이어서 바꿉니다.",
+  risuAccountStagedFiles: (staged: number, total: number) =>
+    `받은 파일 ${staged.toLocaleString()}/${total.toLocaleString()}`,
+  risuAccountDataUnchanged: "지금 데이터는 아직 그대로입니다.",
+  risuAccountReloginResume: "다시 로그인해서 이어 받기",
+  risuAccountDownloaded: "다 받았습니다",
+  risuAccountMissingAsk: (n: number) =>
+    `${n.toLocaleString()}개 항목을 계정에서 찾지 못했거나 읽을 수 없습니다. 이 항목 없이 바꿀까요?`,
+  risuAccountMissingAssets: (n: number) => `이미지 ${n.toLocaleString()}개`,
+  risuAccountMissingCold: (n: number) => `보관된 항목 ${n.toLocaleString()}개`,
+  risuAccountMissingNotFound: "계정에 없음",
+  risuAccountMissingUnreadable: "읽을 수 없음",
+  risuAccountApplyAuto: "빠진 항목이 없으면 이 화면 없이 바로 바꿉니다.",
+  risuAccountApplyWithout: "이 항목 없이 바꾸기",
+  risuAccountApplyFailed: "데이터를 바꾸지 못했습니다. 지금 데이터는 그대로입니다.",
+  risuAccountApplyRetry: "다시 바꾸기",
+  risuAccountApplyingTitle: "데이터를 바꾸는 중",
+  risuAccountApplyingDesc: "몇 초에서 몇 분 걸립니다. 끝나면 자동으로 새로고침됩니다.",
+  risuAccountDone: "가져오기를 마쳤습니다. 새로고침합니다…",
+  risuAccountImportActive:
+    "가져오기가 진행 중입니다\n\n다른 기기에서 RisuAI 계정 가져오기를 시작해서 이 기기에서는 저장할 수 없습니다. 새로고침하면 진행 상황이 보입니다.",
+  risuAccountErrorLoginFailed: "RisuAI가 로그인을 거부했습니다. 다시 로그인해 주세요.",
+  risuAccountErrorNoData:
+    "이 계정에는 저장된 데이터가 없습니다. RisuAI에서 \"계정에 데이터 저장\"이 켜져 있는지 확인하세요.",
+  risuAccountErrorRequestFailed: "RisuAI 서버에 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
+  risuAccountErrorUnreadable: "계정 데이터를 읽지 못했습니다.",
+  risuAccountErrorRateLimited: "RisuAI 서버가 잠시 뒤에 다시 요청하라고 했습니다. 나중에 다시 시도하세요.",
+  risuAccountErrorDiskFull: "서버의 디스크 여유 공간이 부족합니다.",
+  risuAccountErrorMismatch: "가져오기를 시작한 계정과 다른 계정입니다. 같은 계정으로 로그인하세요.",
+  risuAccountErrorStagedUnreadable: "받아 둔 계정 데이터를 읽을 수 없습니다. 가져오기를 취소하고 처음부터 다시 시작하세요.",
 
   // 시스템 → 백업 탭
   systemBackups: "백업",
@@ -2525,6 +2721,57 @@ export const languageKorean = {
   recentChatsTitle: "최근 대화",
   noRecentChatsDesc: "아직 대화한 봇이 없어요",
   hideRecentChats: "대화 목록 숨기기",
+  hideDeactivatedCharacters: "비활성화된 캐릭터 숨기기",
+  hiddenFromSidebarHint: "사이드바에서만 숨겨지며 데이터에는 영향이 없습니다. 비활성화와 달리 성능에도 영향이 없습니다.",
+
+  characterManager: "캐릭터 관리",
+  characterManagerHint: "사용하지 않는 캐릭터는 비활성화하거나 휴지통으로 보내 두면 로딩과 저장이 가벼워집니다. 데이터는 서버에 보관되며 언제든 다시 활성화하거나 복원할 수 있습니다.",
+  characterListSettings: "캐릭터 목록 설정",
+  sortSidebarOrder: "사이드바 순서",
+  sortRecentChats: "최근 대화순",
+  sortByName: "이름순",
+  sortByCreated: "추가일순",
+  sortByChatCount: "채팅 수",
+  hiddenBadge: "숨김",
+  hideFromSidebar: "사이드바에서 숨기기",
+  showInSidebar: "사이드바에 표시",
+  selectionCount: (n: number) => `${n}개 선택`,
+  clearSelection: "선택 해제",
+  folderSettings: "폴더 설정",
+  folderColor: "폴더 색상",
+  folderImage: "폴더 이미지",
+  selectImage: "이미지 선택",
+  resetImage: "기본 이미지로",
+  moveOutOfFolder: "폴더 밖으로",
+  noFolder: "폴더 밖",
+  restore: "복원",
+  deletePermanently: "영구 삭제",
+  deactivateSelectedConfirm: (n: number) => `선택한 ${n}개 캐릭터를 비활성화할까요?\n\n사용하지 않는 캐릭터를 비활성화하면 성능 개선에 도움이 됩니다. 데이터는 서버에 보관되며 언제든 다시 활성화할 수 있습니다.`,
+  trashSelectedConfirm: (n: number) => `선택한 ${n}개 캐릭터를 휴지통으로 보낼까요?`,
+  noCharactersFound: "캐릭터가 없습니다",
+  openCharacter: "열기",
+  activateCharacter: "캐릭터 활성화",
+  filterAll: "전체 보기",
+  filterHiddenOnly: "숨긴 캐릭터만",
+  filterArchivedOnly: "비활성화만",
+  folderIcon: "폴더 아이콘",
+  folderShowName: "아이콘에 폴더 이름 표시",
+  followGlobalSetting: "전역 설정 따름",
+  showLabel: "표시",
+  hideLabel: "숨김",
+  defaultLabel: "기본",
+  emptyTrash: "휴지통 비우기",
+  gridHideNames: "이름 숨기기",
+  moveToTrash: "휴지통으로 보내기",
+  moveToTrashConfirm: "휴지통으로 보낼까요? 캐릭터는 비활성화되어 서버에 보관되며, 휴지통에서 언제든 복원할 수 있습니다: ",
+  trashCharacterDone: "휴지통으로 보냈습니다.",
+  deleteCharacterFailed: "영구 삭제에 실패했습니다: ",
+  folderDisplayMode: "표시 방식",
+  folderModeIcon: "아이콘",
+  folderModeImage: "이미지",
+  folderModeName: "이름",
+  folderImageHint: "이미지를 선택하면 아이콘 자리에 표시됩니다.",
+  emptyTrashConfirm: (n: number) => `휴지통의 캐릭터 ${n}개를 영구 삭제할까요? 되돌릴 수 없습니다.`,
 
   showRequestStatus: "요청 상태 표시",
   requestStatus: {
@@ -2547,4 +2794,35 @@ export const languageKorean = {
     tokensPerSec: "tok/s",
     cacheHit: "캐시 적중 · {n} 토큰",
   },
+  settingActionAdd: "추가",
+  settingActionRename: "이름 변경",
+  settingActionView: "보기",
+  settingActionExport: "내보내기",
+  settingActionImport: "가져오기",
+  settingActionClear: "지우기",
+  showStatistics: "사용 통계",
+  showStatisticsDesc: "지금까지 누적된 사용 통계를 표로 보여줍니다.",
+  exportSettingsReport: "버그 제보용 설정 내보내기",
+  exportSettingsReportDesc: "API 키·캐릭터 등 개인 정보를 뺀 설정을 파일로 받고 클립보드에 복사합니다.",
+  banCharactersetDesc: "선택한 문자 집합이 섞인 응답을 받으면 자동으로 다시 생성합니다.",
+  inlayCompressAllDesc: "저장된 모든 인레이 이미지를 다시 압축해 저장 용량을 줄입니다.",
+  advTabPrompt: "프롬프트·생성",
+  advTabRequest: "요청·모델",
+  advTabAssets: "화면·에셋",
+  advTabDev: "개발·실험",
+  advSectionResponse: "응답 보정",
+  advSectionDevTools: "개발 도구",
+  advSectionExperimental: "실험적 기능",
+  risuTosTitle: "RisuAI 이용약관 동의",
+  risuTosDesc: "이 기능은 RisuAI가 운영하는 서버를 사용합니다.\nPocketRisu는 RisuAI와 별개의 독립 프로젝트이며, 아래 약관은 PocketRisu가 아닌 RisuAI의 약관입니다. 동의하지 않아도 PocketRisu의 다른 기능은 그대로 사용할 수 있습니다.",
+  risuTosScope: "이 약관은 다음 기능에만 적용됩니다:",
+  risuTosScopeRealm: "RisuRealm (캐릭터 둘러보기·검색·다운로드·신고)",
+  risuTosScopeMcp: "MCP 서버 OAuth 로그인 (RisuAI 계정 서버를 통한 인증 중계)",
+  risuTosScopeAccountImport: "RisuAI 계정에서 가져오기 (로그인, 계정에 저장된 데이터 받기)",
+  risuTosTerms: "RisuAI 이용약관",
+  risuTosPrivacy: "RisuAI 개인정보처리방침",
+  risuTosAccept: "동의",
+  risuTosDecline: "동의하지 않음",
+  risuTosGate: "RisuRealm은 RisuAI가 운영하는 서버를 사용합니다. 이용하려면 RisuAI 이용약관에 동의해야 합니다.",
+  risuTosGateButton: "약관 확인",
 } satisfies DeepPartial<typeof import("./en").languageEnglish>;

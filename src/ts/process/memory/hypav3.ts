@@ -1,5 +1,9 @@
 import { type memoryVector, HypaProcesser, similarity, contextHash, getPersistedHypaVector, setPersistedHypaVector } from "./hypamemory";
 import { isContextModel, getContextProvider } from "./contextualEmbedding";
+import {
+    createContextualChunkCacheKey,
+    mapContextualChunkEmbeddings,
+} from "./contextualEmbeddingCache";
 import { TaskRateLimiter } from "./taskRateLimiter";
 import {
     type EmbeddingText,
@@ -13,10 +17,11 @@ import {
     type character,
     getDatabase,
     getCurrentCharacter,
+    getCurrentChat,
 } from "src/ts/storage/database.svelte";
 import { type OpenAIChat } from "../index.svelte";
 import { requestChatData } from "../request/request";
-import { resolveChatMaxResponseTokens } from "../request/modelPresetBinding";
+import { resolveChatMaxResponseTokens, resolveClassicModelId } from "../request/modelPresetBinding";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { chatCompletion, unloadEngine } from "../webllm";
 import { hypaV3ProgressStore } from "src/ts/stores.svelte";
@@ -1688,11 +1693,10 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
     if (settings.summarizationModel === "subModel") {
         console.log(logPrefix, `Using ax model ${db.subModel} for summarization.`);
 
-        // Match requestChatDataMain's model resolution: when seperateModelsForAxModels
-        // is on, the 'memory' slot overrides db.subModel for this request.
-        const actualModel = (db.seperateModelsForAxModels && db.seperateModels?.memory)
-            ? db.seperateModels.memory
-            : db.subModel;
+        // Match requestChatDataMain's model resolution (a legacy model bound
+        // to the chat's memory slot included). A ModelPreset memory slot sends
+        // no classic request, so no local-network URL applies.
+        const actualModel = resolveClassicModelId(getCurrentChat(), 'memory');
         let subModelUrl = '';
         if (actualModel === 'reverse_proxy') {
             subModelUrl = db.forceReplaceUrl ?? '';
@@ -1897,8 +1901,12 @@ class HypaProcesserEx extends HypaProcesser {
     private async addSummaryChunksContextual(chunks: SummaryChunk[]): Promise<void> {
         const provider = getContextProvider(this.model);
 
-        const cacheKeyFor = (text: string, groupTexts: string[]) => {
-            return `${text}${provider.getCacheKeySuffix(groupTexts)}`;
+        const cacheKeyFor = (text: string, groupTexts: string[], chunkIndex: number) => {
+            return createContextualChunkCacheKey(
+                text,
+                provider.getCacheKeySuffix(groupTexts),
+                chunkIndex
+            );
         };
 
         const summaryGroups = new Map<Summary, SummaryChunk[]>();
@@ -1909,25 +1917,28 @@ class HypaProcesserEx extends HypaProcesser {
         }
 
         const groupsToEmbed: SummaryChunk[][] = [];
-        const cachedVectors = new Map<string, memoryVector>();
+        const cachedVectors = new Map<SummaryChunk, memoryVector>();
 
         for (const [, group] of summaryGroups) {
             const groupTexts = group.map(c => c.text);
             let allCached = true;
-            const groupCache = new Map<string, memoryVector>();
+            const groupCache = new Map<SummaryChunk, memoryVector>();
 
-            for (const chunk of group) {
-                const cached: memoryVector = await getPersistedHypaVector(cacheKeyFor(chunk.text, groupTexts));
+            for (let chunkIndex = 0; chunkIndex < group.length; chunkIndex++) {
+                const chunk = group[chunkIndex];
+                const cached: memoryVector = await getPersistedHypaVector(
+                    cacheKeyFor(chunk.text, groupTexts, chunkIndex)
+                );
                 if (cached) {
-                    groupCache.set(chunk.text, cached);
+                    groupCache.set(chunk, cached);
                 } else {
                     allCached = false;
                 }
             }
 
             if (allCached) {
-                for (const [text, vector] of groupCache) {
-                    cachedVectors.set(text, vector);
+                for (const [chunk, vector] of groupCache) {
+                    cachedVectors.set(chunk, vector);
                 }
             } else {
                 groupsToEmbed.push(group);
@@ -1944,24 +1955,29 @@ class HypaProcesserEx extends HypaProcesser {
             for (let i = 0; i < groupsToEmbed.length; i++) {
                 const group = groupsToEmbed[i];
                 const groupTexts = group.map(c => c.text);
-                const embeddings = results[i];
+                const embeddings = results[i] ?? [];
+                const groupVectors = mapContextualChunkEmbeddings(group, embeddings);
 
-                for (let j = 0; j < group.length; j++) {
-                    const chunk = group[j];
-                    const embedding = embeddings[j];
-                    const vector: memoryVector = {
-                        content: chunk.text,
-                        embedding
-                    };
+                for (let chunkIndex = 0; chunkIndex < group.length; chunkIndex++) {
+                    const chunk = group[chunkIndex];
+                    const vector = groupVectors.get(chunk);
+                    if (!vector) {
+                        throw new Error(
+                            `Failed to map contextual vector for summary chunk:\n${chunk.text}`
+                        );
+                    }
 
-                    await setPersistedHypaVector(cacheKeyFor(chunk.text, groupTexts), vector);
-                    cachedVectors.set(chunk.text, vector);
+                    await setPersistedHypaVector(
+                        cacheKeyFor(chunk.text, groupTexts, chunkIndex),
+                        vector
+                    );
+                    cachedVectors.set(chunk, vector);
                 }
             }
         }
 
         for (const chunk of chunks) {
-            const vector = cachedVectors.get(chunk.text);
+            const vector = cachedVectors.get(chunk);
             if (!vector) {
                 throw new Error(
                     `Failed to create vector for summary chunk:\n${chunk.text}`
