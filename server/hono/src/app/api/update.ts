@@ -249,13 +249,18 @@ api.post('/self-update', async (c) => {
       const appDir = process.cwd();
       const updateTmp = path.join(appDir, '.update-tmp');
 
-      // Restore from previous interrupted update
+      // Restore from a previous interrupted update only when its in-progress
+      // marker is still there. A leftover backup/ alone is not proof of an
+      // interrupted update: on Windows the running launcher exe keeps
+      // backup/ files locked, so the restart script's rmdir leaves the folder
+      // behind after a SUCCESSFUL update — restoring from it would roll the
+      // app back to the previous version.
       const prevBackup = path.join(updateTmp, 'backup');
-      try {
-        await fs.access(prevBackup);
+      const inProgressMarker = path.join(updateTmp, 'in-progress');
+      if (existsSync(inProgressMarker) && existsSync(prevBackup)) {
         console.log('[Update] Restoring files from previous interrupted update...');
         await restoreBackup(prevBackup, appDir);
-      } catch { /* no leftover */ }
+      }
       await fs.rm(updateTmp, { recursive: true, force: true }).catch(() => {});
       await fs.mkdir(updateTmp, { recursive: true });
 
@@ -275,6 +280,10 @@ api.post('/self-update', async (c) => {
       // Phase 1: move old files to backup
       const backupDir = path.join(updateTmp, 'backup');
       await fs.mkdir(backupDir, { recursive: true });
+      // Marks "app files are mid-replacement": present from the first move
+      // until the new files are verified in place. Only then does a leftover
+      // backup/ mean an interrupted update (see the restore check above).
+      await fs.writeFile(inProgressMarker, `v${targetVersion}`);
 
       const oldEntries = await fs.readdir(appDir);
       for (const e of oldEntries) {
@@ -321,6 +330,10 @@ api.post('/self-update', async (c) => {
         throw new Error('Update failed, previous version restored. Please try again.');
       }
 
+      // App files are complete and verified: a leftover backup/ from here on
+      // must never be restored over them.
+      await fs.rm(inProgressMarker, { force: true }).catch(() => {});
+
       // Phase 3: update scripts/
       const newScripts = path.join(sourceDir, 'scripts');
       try {
@@ -360,38 +373,50 @@ api.post('/self-update', async (c) => {
           const port = process.env.PORT || 6001;
 
           if (isWin) {
+            // cmd.exe parses .bat files in the OEM code page (e.g. CP949 on
+            // Korean Windows), not UTF-8, so any non-ASCII path (Korean user
+            // name, "바탕 화면") written literally into the script would be
+            // mangled and every command would fail. Keep the script pure
+            // ASCII and pass paths through environment variables, which reach
+            // cmd.exe as UTF-16 via CreateProcessW.
             const batScript = path.join(os.tmpdir(), `risu-restart-${Date.now()}.bat`);
             const utmp = path.join(appDir, '.update-tmp');
-            const binDir = path.join(appDir, 'bin');
-            const binBackup = path.join(utmp, 'old-bin');
             const batLines = [
               '@echo off',
-              'timeout /t 3 /nobreak >nul',
-              `if exist "${path.join(utmp, 'new-bin')}\\" (`,
-              `  if exist "${binDir}\\" (`,
-              `    xcopy /E /I /Y "${binDir}\\*" "${binBackup}\\" >nul`,
-              `  )`,
-              `  xcopy /E /I /Y "${path.join(utmp, 'new-bin')}\\*" "${binDir}\\" >nul`,
-              `  if errorlevel 1 (`,
-              `    echo [Update] bin/ copy failed, restoring backup...`,
-              `    if exist "${binBackup}\\" (`,
-              `      xcopy /E /I /Y "${binBackup}\\*" "${binDir}\\" >nul`,
-              `    )`,
-              `    echo [Update] bin/ restored. Staged files kept for retry.`,
-              `    goto start`,
-              `  )`,
-              `)`,
-              `if exist "${path.join(utmp, 'latest-version')}" (`,
-              `  copy /Y "${path.join(utmp, 'latest-version')}" "${path.join(appDir, '.installed-version')}" >nul`,
-              `)`,
-              `rmdir /s /q "${utmp}" 2>nul`,
+              // Wait ~3s for the server process to exit before touching
+              // bin/. Not `timeout`: with stdio ignored, stdin is NUL and
+              // timeout exits at once ("input redirection is not
+              // supported"); ping does not read stdin.
+              'ping -n 4 127.0.0.1 >nul',
+              'if exist "%RISU_UTMP%\\new-bin\\" (',
+              '  if exist "%RISU_APP_DIR%\\bin\\" (',
+              '    xcopy /E /I /Y "%RISU_APP_DIR%\\bin\\*" "%RISU_UTMP%\\old-bin\\" >nul',
+              '  )',
+              '  xcopy /E /I /Y "%RISU_UTMP%\\new-bin\\*" "%RISU_APP_DIR%\\bin\\" >nul',
+              '  if errorlevel 1 (',
+              '    echo [Update] bin/ copy failed, restoring backup...',
+              '    if exist "%RISU_UTMP%\\old-bin\\" (',
+              '      xcopy /E /I /Y "%RISU_UTMP%\\old-bin\\*" "%RISU_APP_DIR%\\bin\\" >nul',
+              '    )',
+              '    echo [Update] bin/ restored. Staged files kept for retry.',
+              '    goto start',
+              '  )',
+              ')',
+              'if exist "%RISU_UTMP%\\latest-version" (',
+              '  copy /Y "%RISU_UTMP%\\latest-version" "%RISU_APP_DIR%\\.installed-version" >nul',
+              ')',
+              'rmdir /s /q "%RISU_UTMP%" 2>nul',
               ':start',
-              `cd /d "${appDir}"`,
-              `start "" "${path.join(appDir, 'bin', 'bun.exe')}" "${path.join(appDir, 'server', 'node', 'server.ts')}"`,
+              'cd /d "%RISU_APP_DIR%"',
+              'start "" "%RISU_APP_DIR%\\bin\\bun.exe" "%RISU_APP_DIR%\\server\\node\\server.ts"',
               'exit /b 0',
             ];
-            await Bun.write(batScript, batLines.join('\r\n'));
-            Bun.spawn(['cmd.exe', '/c', batScript], { detached: true, stdio: ['ignore', 'ignore', 'ignore'] });
+            await Bun.write(batScript, Buffer.from(batLines.join('\r\n'), 'ascii'));
+            Bun.spawn(['cmd.exe', '/c', batScript], {
+              detached: true,
+              stdio: ['ignore', 'ignore', 'ignore'],
+              env: { ...process.env, RISU_APP_DIR: appDir, RISU_UTMP: utmp },
+            });
           } else {
             const restartScript = path.join(os.tmpdir(), `risu-restart-${Date.now()}.ts`);
             const scriptContent = `

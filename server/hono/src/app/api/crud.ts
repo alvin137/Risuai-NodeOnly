@@ -6,6 +6,8 @@ import { db as sqliteDb, kvDel, kvSet } from "../../utils/db";
 import { checkActiveSession } from "../session";
 import { findAssetManifestLossOwners, hydrateAssetManifests, stripAssetManifests } from "../../utils/asset-manifest-migration.js";
 import { pluginStorage } from "../../utils/plugin-storage-store.js";
+import { findArchiveConflicts, findUnmergedArchivedChats, restoreArchivedChatsForDisk } from "../../utils/archive.js";
+import { databaseHashDiagnostics, databasePatchHashCache } from "./patch.js";
 
 export function registerCrud(api: Hono) {
 
@@ -56,6 +58,8 @@ api.post("/write", async (c) => {
     try {
         return await queueStorageOperation(async () => {
             const key = Buffer.from(filePath, 'hex').toString('utf-8');
+            let persistedHashes: Record<string, unknown> | undefined;
+            let persistedView: unknown;
 
             // ETag conflict detection for database.bin
             if (key === 'database/database.bin') {
@@ -101,6 +105,15 @@ api.post("/write", async (c) => {
                     let persistedEtag: string;
                     const incomingDb = await decodeRisuSave(fileContent);
                     const currentDb = await ensureDatabaseCache();
+                    const archiveConflict = findArchiveConflicts(currentDb, incomingDb, null);
+                    if (archiveConflict) {
+                        console.warn(`[Write] Rejected: ${archiveConflict}`);
+                        return c.json({
+                            error: `Write rejected: ${archiveConflict}`,
+                            code: 'ARCHIVE_GUARD_REJECTED',
+                            currentEtag: getDbetag() ?? undefined,
+                        }, 409);
+                    }
                     const manifestLosses = currentDb
                         ? findAssetManifestLossOwners(currentDb, incomingDb)
                         : [];
@@ -115,7 +128,20 @@ api.post("/write", async (c) => {
                     });
                     if (pluginMigration.migrated) incomingDb.pluginCustomStorage = {};
                     await ensureChatStore();
-                    const fullDb = hydrateAssetManifests(reassembleFullDb(incomingDb), assetManifestStore);
+                    let fullDb = hydrateAssetManifests(reassembleFullDb(incomingDb), assetManifestStore);
+                    // Same archive-row restore as persistDbCacheWithChats: a
+                    // full write must not land a reactivated character's
+                    // bodiless stubs on disk while its rows hold the bodies.
+                    if (findUnmergedArchivedChats(fullDb).length > 0) {
+                        try {
+                            fullDb = await restoreArchivedChatsForDisk(fullDb, '/api/write');
+                        } catch (error) {
+                            const err = new Error(`write aborted: a deactivated character's archive row is unreadable — ${(error as Error)?.message || error}`);
+                            recordPersistFailure(err, '/api/write:archive-unreadable');
+                            console.error(`[Write] ${err.message}`);
+                            return c.json({ error: 'Write aborted: archive row unreadable' }, 500);
+                        }
+                    }
 
                     // Mirror the patch-persist guard (persistDbCacheWithChats):
                     // a malformed full-write payload could carry chats with
@@ -143,9 +169,24 @@ api.post("/write", async (c) => {
                     // Re-init chat store from merged result
                     initChatStore(fullDb);
                     kvSet(key, mergedContent);
-                    const clientView = normalizeJSON(stripAssetManifests(stripChatsFromDb(fullDb), assetManifestStore, { activate: 'reconcile' }).db);
-                    persistedEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(clientView)));
+                    persistedView = normalizeJSON(stripAssetManifests(stripChatsFromDb(fullDb), assetManifestStore, { activate: 'reconcile' }).db);
+                    persistedEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(persistedView)));
                     setDbetag(persistedEtag);
+                    // Hashes of that same view, so the client can tell at once
+                    // whether the baseline it re-seeds from its own bytes matches
+                    // what the server holds — a silent difference here is what
+                    // turns every later save into a full write.
+                    try {
+                        // keyHashes first: hash() then composes from the cached
+                        // per-key values instead of walking the view again.
+                        const diagnostics = databaseHashDiagnostics(persistedView);
+                        persistedHashes = {
+                            serverHash: databasePatchHashCache.hash(persistedView).toString(16),
+                            ...diagnostics,
+                        };
+                    } catch {
+                        persistedHashes = undefined;
+                    }
                 } catch (e) {
                     console.error('[Write] Failed to merge chats into database.bin:', (e as Error).message);
                     // Do NOT write stubs-only to disk — that would permanently
@@ -158,7 +199,16 @@ api.post("/write", async (c) => {
 
             // Update ETag, backup, and invalidate cache after database.bin write
             if (key === 'database/database.bin') {
-                delete dbCache[DB_HEX_KEY];
+                // Keep the cache warm with the view just persisted: it is the
+                // exact object the next /api/read or /api/patch would rebuild
+                // by cold-decoding the blob (stripped + normalized, and the
+                // patch hash cache is already keyed on it above). Dropping it
+                // cost one full decode after every full write.
+                if (persistedView) {
+                    dbCache[DB_HEX_KEY] = persistedView;
+                } else {
+                    delete dbCache[DB_HEX_KEY];
+                }
                 if (saveTimers[DB_HEX_KEY]) {
                     clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
@@ -170,7 +220,8 @@ api.post("/write", async (c) => {
             // TODO: handle dbEtag
             return c.json({
                 success: true,
-                etag: key === 'database/database.bin' ? getDbetag() : undefined
+                etag: key === 'database/database.bin' ? getDbetag() : undefined,
+                ...(key === 'database/database.bin' && persistedHashes ? persistedHashes : {}),
             });
         });
     } catch (error) {
@@ -179,6 +230,7 @@ api.post("/write", async (c) => {
 });
 
 api.get("/remove", async (c) => {
+    if (!checkActiveSession(c)) return c.json({ error: 'Session deactivated' }, 423);
     const filePath = c.req.header('file-path');
     if (!filePath) {
         return c.json({ error: 'File path required' }, 400);

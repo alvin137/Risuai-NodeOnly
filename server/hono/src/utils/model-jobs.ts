@@ -171,6 +171,16 @@ function requestUpstreamStream(
       },
     );
 
+    // Native HTTP agents may enable TCP keepalive with a very short probe
+    // interval (1s / 10 retries). If an intermediary stops answering probes
+    // while a model is thinking, Linux can terminate the connection with read
+    // ETIMEDOUT well before the request timeout. Keep this upstream model-job
+    // socket alive via the request timeout instead of aggressive TCP
+    // keepalive probes.
+    req.on("socket", (socket) => {
+      socket.setKeepAlive(false);
+    });
+
     req.on("error", (error) => {
       finishReject(error);
     });
@@ -320,7 +330,7 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
     `);
   const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
   const stmtRunningForChat = db.prepare(
-    `SELECT id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`,
+    `SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`,
   );
   const stmtSetUpstream = db.prepare(
     `UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`,
@@ -633,12 +643,15 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
     // server-side at creation time (design §3 "중단"). Main jobs only: aux
     // side requests share the send's chat but are not generations.
     if (kind === "main") {
-      const running = stmtRunningForChat.get(chatId) as { id: string } | null;
+      const running = stmtRunningForChat.get(chatId) as { id: string; generation_id: string | null } | null;
       if (running) {
+        // jobId + generationId let the client tell "my own job from a
+        // retried send — reattach" apart from a real conflict.
         return {
           error: "A job is already running for this chat",
           httpStatus: 409,
           jobId: running.id,
+          generationId: running.generation_id,
         };
       }
     }
@@ -800,7 +813,7 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
       const result = createJob(body);
       if (result.error)
         return c.json(
-          { error: result.error, jobId: result.jobId },
+          { error: result.error, jobId: result.jobId, generationId: result.generationId },
           result.httpStatus as 400 | 409,
         );
       return c.json({ jobId: result.jobId });
@@ -907,4 +920,4 @@ function createModelJobs(opts: ModelJobsOptions = {}) {
   };
 }
 
-export { createModelJobs, normalizeUpstreamHeaders };
+export { createModelJobs, normalizeUpstreamHeaders, requestUpstreamStream };

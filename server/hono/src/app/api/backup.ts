@@ -8,8 +8,10 @@ import {
   ensureInlayDir,
   flushPendingDb,
   getInlaySidecarPath,
-  initChatStore,
+  initChatStoreFromDisk,
   invalidateDbCache,
+  dbCache,
+  DB_HEX_KEY,
   isInvalidBackupPathSegment,
   isSafeInlayId,
   listInlayFiles,
@@ -26,9 +28,11 @@ import {
   kvDel,
   kvDelPrefix,
   kvGet,
+  kvGetUpdatedAt,
   kvList,
   kvListWithSizes,
   kvSet,
+  kvSize,
   db as sqliteDb,
 } from "../../utils/db";
 import path from "node:path";
@@ -49,23 +53,42 @@ import {
 } from "./migrate";
 import { checkActiveSession } from "../session";
 import { pluginStorage } from "../../utils/plugin-storage-store.js";
+import {
+  ARCHIVE_META_PREFIX,
+  ARCHIVE_PREFIX,
+  archivedStubsOf,
+  inlineArchivedCharacters,
+} from "../../utils/archive.js";
 
 export const backupApp = new Hono();
 
 async function buildFullExportDbValue() {
   const raw = kvGet("database/database.bin");
   if (!raw) return null;
-  if (pluginStorage.list().length === 0) return Buffer.from(raw);
+  const hasPluginRows = pluginStorage.list().length > 0;
+  // Stubs count too: a database that still points at rows which are gone
+  // must fail the export below instead of shipping the raw stub list
+  // (which importers would silently drop).
+  const hasArchive = kvList(ARCHIVE_META_PREFIX).length > 0 || kvList(ARCHIVE_PREFIX).length > 0
+    || (dbCache[DB_HEX_KEY] ? archivedStubsOf(dbCache[DB_HEX_KEY]).length > 0 : false);
+  if (!hasPluginRows && !hasArchive) return Buffer.from(raw);
   const database: any = await decodeRisuSave(raw);
-  const merged = pluginStorage.readAll();
-  const inline = database.pluginCustomStorage;
-  if (inline && typeof inline === "object") {
-    for (const key of Object.keys(inline)) Object.defineProperty(merged, key, {
-      value: Object.getOwnPropertyDescriptor(inline, key)!.value,
-      enumerable: true, writable: true, configurable: true,
-    });
+  if (hasPluginRows) {
+    const merged = pluginStorage.readAll();
+    const inline = database.pluginCustomStorage;
+    if (inline && typeof inline === "object") {
+      for (const key of Object.keys(inline)) Object.defineProperty(merged, key, {
+        value: Object.getOwnPropertyDescriptor(inline, key)!.value,
+        enumerable: true, writable: true, configurable: true,
+      });
+    }
+    database.pluginCustomStorage = merged;
   }
-  database.pluginCustomStorage = merged;
+  // Deactivated characters travel inline: a .bin must be a complete legacy
+  // database for upstream RisuAI and older PocketRisu builds, which know
+  // nothing about the archive. Throws when a payload is missing rather than
+  // shipping a backup that would import as a lost character.
+  await inlineArchivedCharacters(database);
   return Buffer.from(encodeRisuSaveLegacy(database));
 }
 
@@ -78,12 +101,16 @@ async function estimateServerBackupSize() {
     try { total += (await fs.stat(entry.filePath)).size; } catch {}
     try { total += (await fs.stat(getInlaySidecarPath(entry.id))).size; } catch {}
   }
+  // Deactivated characters are inlined into database.risudat on export.
+  // Counting every archive row (orphans included) over-estimates, which is
+  // the safe direction for a free-space preflight.
+  for (const key of kvList(ARCHIVE_PREFIX)) total += kvSize(key) || 0;
   return total;
 }
 
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Minimum free disk space headroom multiplier: require 2× the backup size to be free
-const BACKUP_DISK_HEADROOM = 2;
+export const BACKUP_DISK_HEADROOM = 2;
 
 // Heartbeat interval for NDJSON import progress stream. 5 s by default —
 // shorter than every common reverse-proxy response timeout (nginx 60 s, Cloudflare
@@ -211,7 +238,7 @@ function encodeBackupEntry(name: string, data: any) {
   return Buffer.concat([nameLength, encodedName, dataLength, data]);
 }
 
-async function checkDiskSpace(requiredBytes: number) {
+export async function checkDiskSpace(requiredBytes: number) {
   try {
     const saveDir = path.join(process.cwd(), "save");
     const stats = await fs.statfs(saveDir);
@@ -294,9 +321,44 @@ function parseBackupChunk(buffer, onEntry) {
   return buffer.subarray(offset);
 }
 
+// ─── Backup import guards ───────────────────────────────────────────────────
+
+function backupImportError(message: string, code: string) {
+  const error: Error & { code?: string } = new Error(message);
+  error.code = code;
+  return error;
+}
+
+// Upstream RisuAI (web build, account sync) has encrypted database.risudat in
+// its local backups since v2026.6.102 (kwaroran/RisuAI d0548267). The key is
+// fetched from sv.risuai.xyz per backup and is not obtainable from here.
+const BACKUP_ENCRYPTED_MESSAGE =
+  'This backup was exported from the RisuAI web version (risuai.xyz), so its database is encrypted and can only be opened on risuai.xyz. ' +
+  'Turn on "Save Data in Account" in RisuAI, then use "Import from RisuAI account" in Data Migration. Your existing database was not replaced.';
+
+// decodeRisuSave has lenient fallbacks that can turn random bytes into a
+// msgpack primitive instead of throwing, so the result must also be an object.
+async function assertBackupDatabaseDecodable(raw: Uint8Array) {
+  let decoded;
+  try {
+    decoded = await decodeRisuSave(raw);
+  } catch (error) {
+    throw backupImportError(
+      `Backup database could not be decoded (${(error as Error)?.message || error}). The file may be corrupted or encrypted. Your existing database was not replaced.`,
+      "BACKUP_DATABASE_UNREADABLE",
+    );
+  }
+  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+    throw backupImportError(
+      "Backup database is not a RisuAI database. The file may be corrupted or encrypted. Your existing database was not replaced.",
+      "BACKUP_DATABASE_UNREADABLE",
+    );
+  }
+}
+
 // ─── Shared backup import logic ─────────────────────────────────────────────
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
-async function importBackupFromSource(
+export async function importBackupFromSource(
   dataSource: any,
   { maxBytes = 0, totalBytes = 0, onProgress = null }: any = {},
 ) {
@@ -307,7 +369,14 @@ async function importBackupFromSource(
   let pendingChunks = [];
   let pendingTotal = 0;
   let nextEntryThreshold = 8;
-  let hasDatabase = false;
+  // database.risudat is held back and written only after the whole stream
+  // was read and the payload proved decodable (see below the loop).
+  let pendingDatabase: Buffer | null = null;
+  // Set when the upstream encryption marker is seen. The upload is then
+  // only drained: replying while the client is still sending makes the
+  // browser report a connection reset instead of delivering the error
+  // event, so the rejection waits for the stream end.
+  let encryptedMarker = false;
   let assetsRestored = 0;
   let bytesReceived = 0;
   let batchCount = 0;
@@ -316,6 +385,19 @@ async function importBackupFromSource(
   const importedSidecarIds = new Set();
   const explicitSidecarMap = new Map();
   const legacyInlayInfoMap = new Map();
+  // Rows a backup replaces wholesale. They are deleted in the final
+  // transaction, and only those the backup did not bring: entries are
+  // committed in BATCH_SIZE batches, so a delete in the first batch survived
+  // a rejection later in the stream (duplicate entry, the encryption marker
+  // upstream writes after every asset, a truncated upload, an undecodable
+  // database) and left the old database without its images and cold items.
+  // Rows the import creates are removed again when it fails (createdKeys).
+  // Incoming rows overwrite same-named old rows on the way in and stay;
+  // asset names are content hashes and cold ids are UUIDs, so those carry
+  // the same data.
+  const REPLACED_PREFIXES = ["assets/", "inlay/", "inlay_thumb/", "inlay_meta/", "inlay_info/", "coldstorage/", "drafts/", "remotes/"];
+  const importedKeys = new Set<string>();
+  const createdKeys = new Set<string>();
 
   const stagingDir = path.join(savePath, "inlays_import_staging");
   const backupInlayDir = path.join(savePath, "inlays_import_backup");
@@ -323,11 +405,21 @@ async function importBackupFromSource(
   await fs.rm(backupInlayDir, { recursive: true, force: true });
   await fs.mkdir(stagingDir, { recursive: true });
 
+  // Entry ids become file names here. Ids are validated before use, and
+  // this check keeps a crafted name from writing outside the staging dir
+  // even if a parser misses one (e.g. "\" separators on Windows).
+  const resolvedStagingDir = path.resolve(stagingDir) + path.sep;
+  function assertInsideStagingDir(filePath: string) {
+    if (!path.resolve(filePath).startsWith(resolvedStagingDir)) {
+      throw new Error(`Path escapes inlay import staging directory: ${filePath}`);
+    }
+    return filePath;
+  }
   function stagingInlayFilePath(id, ext) {
-    return path.join(stagingDir, `${id}.${normalizeInlayExt(ext)}`);
+    return assertInsideStagingDir(path.join(stagingDir, `${id}.${normalizeInlayExt(ext)}`));
   }
   function stagingSidecarPath(id) {
-    return path.join(stagingDir, `${id}.meta.json`);
+    return assertInsideStagingDir(path.join(stagingDir, `${id}.meta.json`));
   }
   function writeStagingInlayFileSync(id, ext, buffer, info) {
     const normalizedExt = normalizeInlayExt(ext);
@@ -353,32 +445,14 @@ async function importBackupFromSource(
   }
 
   await flushPendingDb();
-  createBackupAndRotate();
+  // Always snapshot the live database right before it is replaced. The
+  // default cooldown could skip this when an autosave snapshot landed
+  // within the last few minutes, leaving no pre-import copy to restore.
+  createBackupAndRotate({ force: true });
 
   sqliteDb.exec("PRAGMA synchronous = OFF");
 
   sqliteDb.exec("BEGIN");
-  kvDelPrefix("assets/");
-  kvDelPrefix("inlay/");
-  kvDelPrefix("inlay_thumb/");
-  kvDelPrefix("inlay_meta/");
-  kvDelPrefix("inlay_info/");
-  kvDelPrefix("coldstorage/");
-  // Composer drafts are session/device-local and not carried in the backup;
-  // wipe stale ones so an old snapshot's chats don't resurrect later drafts.
-  kvDelPrefix("drafts/");
-  // Same reasoning as clearExistingData (save-folder import path): wipe stale
-  // remote payloads from the prior user before this backup's contents land.
-  // .bin backups never carry REMOTE blocks today, so the migration won't
-  // resolveRemote on them — but keeping the two import paths consistent
-  // avoids a contamination regression if that ever changes (upstream sync,
-  // plugin-generated buffers, etc.).
-  kvDelPrefix("remotes/");
-  // Allow remote-block migration to re-evaluate against the new database.bin.
-  // (.bin backups themselves never carry REMOTE blocks — legacy msgpack
-  // format only — but a fresh import is a clear "data changed" signal.)
-  kvDel(REMOTE_MIGRATION_MARKER_KEY);
-  clearEntities();
 
   try {
     for await (const chunk of dataSource) {
@@ -400,6 +474,7 @@ async function importBackupFromSource(
       pendingTotal = 0;
 
       const remaining = parseBackupChunk(buffer, (name, data) => {
+        if (encryptedMarker) return;
         if (seenEntryNames.has(name)) {
           throw new Error(`Duplicate backup entry: ${name}`);
         }
@@ -409,6 +484,11 @@ async function importBackupFromSource(
         const inlaySidecar = parseInlaySidecarBackupName(name);
 
         if (inlayRaw) {
+          // parseInlayBackupName only rejects "/"; an id with "\"
+          // or ".." would escape the staging dir on Windows.
+          if (!isSafeInlayId(inlayRaw.id)) {
+            throw new Error(`Invalid inlay backup entry name: ${name}`);
+          }
           importedInlayIds.add(inlayRaw.id);
           if (inlayRaw.ext) {
             writeStagingInlayFileSync(
@@ -498,18 +578,35 @@ async function importBackupFromSource(
           }
         } else if (name.startsWith("inlay_thumb/")) {
           // Skip deprecated thumbnail entries from legacy backups
+        } else if (name === "encryption.risudat") {
+          // Upstream RisuAI (web build, account sync) writes this
+          // marker when database.risudat is AES-GCM encrypted with
+          // a key only sv.risuai.xyz hands out. We cannot read it,
+          // and storing the ciphertext bricked the instance on the
+          // next boot, so nothing after this marker is stored and
+          // the import is rejected once the upload has been read.
+          let meta: any = null;
+          try { meta = JSON.parse(data.toString("utf-8")); } catch (_) {}
+          if (meta?.type === "account") {
+            encryptedMarker = true;
+          }
+          // Unknown marker shape: upstream ignores it and loads the
+          // database as-is, so do the same — the decode check
+          // below the loop still guards against garbage.
         } else {
           const storageKey = resolveBackupStorageKey(name);
-          const storageValue = storageKey.startsWith("coldstorage/")
-            ? encodeColdStorageCanonicalBuffer(
-                parseColdStorageJsonBuffer(data, name, { allowPlainJson: true })
-                  .coldData,
-              )
-            : data;
-          kvSet(storageKey, storageValue);
           if (storageKey === "database/database.bin") {
-            hasDatabase = true;
+            pendingDatabase = data;
           } else {
+            const storageValue = storageKey.startsWith("coldstorage/")
+              ? encodeColdStorageCanonicalBuffer(
+                  parseColdStorageJsonBuffer(data, name, { allowPlainJson: true })
+                    .coldData,
+                )
+              : data;
+            if (kvGetUpdatedAt(storageKey) === null) createdKeys.add(storageKey);
+            kvSet(storageKey, storageValue);
+            importedKeys.add(storageKey);
             assetsRestored += 1;
           }
         }
@@ -542,12 +639,22 @@ async function importBackupFromSource(
       }
     }
 
+    if (encryptedMarker) {
+      throw backupImportError(BACKUP_ENCRYPTED_MESSAGE, "BACKUP_ENCRYPTED");
+    }
     if (pendingTotal > 0) {
       throw new Error("Backup stream ended with incomplete entry");
     }
-    if (!hasDatabase) {
+    if (!pendingDatabase) {
       throw new Error("Backup does not contain database.risudat");
     }
+    // Prove the database decodes before it replaces the live blob. Up to
+    // v1.11.2 the bytes were committed first and decoded only afterwards,
+    // so an unreadable payload (encrypted upstream backup, corrupt file)
+    // left /api/read failing with 500 on every boot — infinite loading
+    // with no way back from the UI.
+    await assertBackupDatabaseDecodable(pendingDatabase);
+    kvSet("database/database.bin", pendingDatabase);
     for (const [id, info] of legacyInlayInfoMap.entries()) {
       if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
         writeStagingSidecarSync(id, info);
@@ -556,11 +663,43 @@ async function importBackupFromSource(
     // Full backup import replaces plugin storage too. The backup carries it
     // inside database.risudat and the post-import decode splits it back to KV.
     kvDelPrefix(pluginStorage.PREFIX);
+    // See REPLACED_PREFIXES. archive/ and archive-meta/ rows are
+    // deliberately NOT wiped: the imported database is inlined and
+    // references none of them, and the pre-import snapshot may still.
+    // They become orphan rows for the dashboard purge. Composer drafts are
+    // session/device-local and not carried in the backup, so stale ones
+    // go and an old snapshot's chats don't resurrect later drafts. Stale
+    // remote payloads go for the same reason as in clearExistingData
+    // (save-folder import): .bin backups never carry REMOTE blocks today,
+    // but keeping the two import paths consistent avoids a contamination
+    // regression if that ever changes.
+    for (const prefix of REPLACED_PREFIXES) {
+      for (const key of kvList(prefix)) {
+        if (!importedKeys.has(key)) kvDel(key);
+      }
+    }
+    // Allow remote-block migration to re-evaluate against the new
+    // database.bin — a fresh import is a clear "data changed" signal.
+    kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    clearEntities();
     sqliteDb.exec("COMMIT");
   } catch (error) {
     try {
       sqliteDb.exec("ROLLBACK");
     } catch (_) {}
+    // Earlier batches are committed already: take back the rows they added.
+    if (createdKeys.size > 0) {
+      try {
+        sqliteDb.transaction(() => {
+          for (const key of createdKeys) kvDel(key);
+        })();
+      } catch (cleanupError) {
+        console.error(
+          `[Backup Import] Could not remove ${createdKeys.size} row(s) of the failed import:`,
+          cleanupError,
+        );
+      }
+    }
     await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     await fs
       .rm(backupInlayDir, { recursive: true, force: true })
@@ -569,6 +708,11 @@ async function importBackupFromSource(
   } finally {
     sqliteDb.exec("PRAGMA synchronous = NORMAL");
   }
+
+  // The new database is committed: drop what describes the old one now. A
+  // failure in the inlay swap below throws past the rest of this function,
+  // and a store left behind would be flushed back over the import.
+  invalidateDbCache();
 
   await ensureInlayDir();
   try {
@@ -589,19 +733,19 @@ async function importBackupFromSource(
     throw swapError;
   }
 
-  invalidateDbCache();
-
   // Trigger cold storage migration now so import result includes failure count.
   const dbRaw = kvGet("database/database.bin");
   let coldStorageFailed = 0;
+  let pluginStorageColdFailed = 0;
   if (dbRaw) {
-    const migration = {};
+    const migration: any = {};
     const dbObj = await decodeDatabaseWithPersistentChatIds(dbRaw, {
       createBackup: false,
       migrationResult: migration,
     });
     coldStorageFailed = migration.coldStorageFailed || 0;
-    initChatStore(dbObj);
+    pluginStorageColdFailed = migration.pluginStorageColdFailed || 0;
+    await initChatStoreFromDisk(dbObj);
   }
 
   try {
@@ -621,7 +765,12 @@ async function importBackupFromSource(
       `[Backup Import] ${coldStorageFailed} cold storage character(s) could not be restored`,
     );
   }
-  return { assetsRestored, bytesReceived, coldStorageFailed };
+  if (pluginStorageColdFailed > 0) {
+    console.error(
+      `[Backup Import] ${pluginStorageColdFailed} plugin storage item(s) could not be restored from cold storage`,
+    );
+  }
+  return { assetsRestored, bytesReceived, coldStorageFailed, pluginStorageColdFailed };
 }
 
 // ── Server-side backup endpoints ────────────────────────────────────────────
@@ -901,11 +1050,12 @@ backupApp.post("/server/restore", async (c) => {
             ok: true,
             assetsRestored: result.assetsRestored,
             coldStorageFailed: result.coldStorageFailed,
+            pluginStorageColdFailed: result.pluginStorageColdFailed,
           }) + "\n",
         );
       } catch (error) {
         await s.write(
-          JSON.stringify({ type: "error", message: (error as Error).message }) +
+          JSON.stringify({ type: "error", message: (error as Error).message, code: (error as any)?.code }) +
             "\n",
         );
       } finally {
@@ -971,7 +1121,7 @@ backupApp.get("/server/download/:filename", async (c, next) => {
 // ── Settings-only export ────────────────────────────────────────────────────
 
 function stripToSettingsOnly(dbObj: any) {
-  return { ...dbObj, characters: [], characterOrder: [] };
+  return { ...dbObj, characters: [], characterOrder: [], nodeOnlyArchivedCharacters: [] };
 }
 
 function statsBasename(value: unknown): string {
@@ -1256,7 +1406,6 @@ backupApp.post("/import", async (c, next) => {
   if (isImportInProgress()) {
     return c.json({ error: "Another import is already in progress" }, 409);
   }
-  setImportProgress(true);
 
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (
@@ -1266,6 +1415,9 @@ backupApp.post("/import", async (c, next) => {
   ) {
     return c.json({ error: "Backup exceeds max allowed size" }, 413);
   }
+  setImportProgress(true);
+  // The request body stream; HonoRequest itself is not async-iterable.
+  const uploadBody = c.req.raw.body ?? [];
 
   // NDJSON streaming keeps the response socket alive during long
   // post-upload work (WAL checkpoint, cold-storage migration). Without it
@@ -1279,14 +1431,18 @@ backupApp.post("/import", async (c, next) => {
   if (!wantsNdjson) {
     // Simple path — no streaming
     try {
-      const result = await importBackupFromSource(c.req, {
+      const result = await importBackupFromSource(uploadBody, {
         maxBytes: BACKUP_IMPORT_MAX_BYTES,
       });
       return c.json({
         ok: true,
         assetsRestored: result.assetsRestored,
         bytesReceived: result.bytesReceived,
+        coldStorageFailed: result.coldStorageFailed,
+        pluginStorageColdFailed: result.pluginStorageColdFailed,
       });
+    } catch (error) {
+      return c.json({ error: (error as Error)?.message || "backup import failed", code: (error as any)?.code }, 500);
     } finally {
       setImportProgress(false);
     }
@@ -1315,7 +1471,7 @@ backupApp.post("/import", async (c, next) => {
         let lastProgressWrite = 0;
         const totalBytes = Number.isFinite(contentLength) ? contentLength : 0;
 
-        const result = await importBackupFromSource(c.req, {
+        const result = await importBackupFromSource(uploadBody, {
           maxBytes: BACKUP_IMPORT_MAX_BYTES,
           totalBytes,
           onProgress: async (received: number, total: number) => {
@@ -1342,6 +1498,7 @@ backupApp.post("/import", async (c, next) => {
             ok: true,
             assetsRestored: result.assetsRestored,
             coldStorageFailed: result.coldStorageFailed,
+            pluginStorageColdFailed: result.pluginStorageColdFailed,
           }) + "\n",
         );
       } catch (error) {
@@ -1350,6 +1507,7 @@ backupApp.post("/import", async (c, next) => {
             JSON.stringify({
               type: "error",
               message: (error as Error)?.message || "backup import failed",
+              code: (error as any)?.code,
             }) + "\n",
           );
         } catch {

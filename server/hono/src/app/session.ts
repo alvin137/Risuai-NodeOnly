@@ -3,6 +3,7 @@ import nodeCrypto from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { Hono } from "hono";
 import type { Context, HonoRequest, Next } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { createSessionLock } from "../utils/session-lock.js";
 
 export const sessionApp = new Hono();
@@ -58,6 +59,17 @@ export function sessionAuthMiddleware(c: Context, next: Next) {
 // takes ownership on a user-active write; stale writers receive 423.
 export const sessionLock = createSessionLock();
 
+// A started RisuAI account import (api/risu-account.ts) will replace all
+// data: nothing may write until it ends. The probe is registered by that
+// module so this one does not import the backup stack.
+let accountImportBlocking: () => boolean = () => false;
+export function setAccountImportBlockingProbe(probe: () => boolean) {
+  accountImportBlocking = probe;
+}
+export function isAccountImportBlocking() {
+  return accountImportBlocking();
+}
+
 /**
  * Check Header "x-session-id".
  * If no session ID provided, allow by default (for clients without session support).
@@ -65,7 +77,22 @@ export const sessionLock = createSessionLock();
  * @param {Context} c - Hono context
  * @returns {boolean} - true if request is allowed to proceed, false if it should be rejected with 423
  */
-export function checkActiveSession(c: Context): boolean {
+export function checkActiveSession(
+  c: Context,
+  { allowDuringAccountImport = false } = {},
+): boolean {
+  // Its own routes work from any open import screen; every other write is
+  // refused with a code the client turns into the import screen. Thrown so
+  // every caller answers with this body instead of its generic 423.
+  if (accountImportBlocking()) {
+    if (allowDuringAccountImport) return true;
+    throw new HTTPException(423, {
+      res: Response.json(
+        { error: "A RisuAI account import is in progress", code: "ACCOUNT_IMPORT_ACTIVE" },
+        { status: 423 },
+      ),
+    });
+  }
   const clientSessionId = c.req.header("x-session-id") ?? "";
   const userActive = c.req.header("x-user-active") === "1";
   const result = sessionLock.checkWrite(clientSessionId, userActive);
@@ -81,7 +108,8 @@ export function checkActiveSession(c: Context): boolean {
 
 sessionApp.get("/lock-status", (c) => {
   const id = c.req.header("x-session-id") ?? "";
-  return c.json({ state: sessionLock.peek(id) });
+  // During an account import every open page reloads into the import screen.
+  return c.json({ state: accountImportBlocking() ? "stale" : sessionLock.peek(id) });
 });
 
 sessionApp.post("/", async (c) => {

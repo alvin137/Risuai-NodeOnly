@@ -90,16 +90,34 @@ export function createPluginStorageStore(deps: Deps) {
   const dropSnapshotTx = db.transaction((id: string) => { kvDel(snapshotMapKeyFor(id)); kvDelPrefix(snapshotPrefixFor(id)); gcBlobs(); });
   const blobSizes = () => new Map(kvListWithSizes(BLOB_PREFIX).map((entry) => [entry.key.slice(BLOB_PREFIX.length), entry.size]));
   const legacyBytes = (id: string) => kvListWithSizes(snapshotPrefixFor(id)).reduce((sum, entry) => sum + entry.size, 0);
-  const snapshotBytes = (id: string) => {
-    const maps = listSnapshotMaps(), self = maps.find((map) => map.id === id); if (!self) return legacyBytes(id);
-    const shared = new Set<string>(); for (const other of maps) if (other.id !== id) for (const [, sha] of other.map.entries) shared.add(sha);
-    const sizes = blobSizes(), counted = new Set<string>(); let total = self.size;
-    for (const [, sha] of self.map.entries) if (!shared.has(sha) && !counted.has(sha)) { counted.add(sha); total += sizes.get(sha) || 0; }
-    return total;
+  // Both sizes of every snapshot in one pass: id → { bytes, logicalBytes }.
+  // bytes is the marginal cost (blobs only that snapshot references + its map
+  // row), logicalBytes counts every referenced blob, as if nothing were shared.
+  // Sizing snapshots one by one decoded every map per snapshot, which took
+  // seconds with a large plugin set.
+  const snapshotSizes = () => {
+    const out = new Map<string, { bytes: number; logicalBytes: number }>();
+    const maps = listSnapshotMaps(), sizes = blobSizes();
+    // How many snapshots reference each blob (a snapshot counts once).
+    const referrers = new Map<string, number>(), shasOf = new Map<string, Set<string>>();
+    for (const { id, map } of maps) {
+      const shas = new Set(map.entries.map(([, sha]) => sha)); shasOf.set(id, shas);
+      for (const sha of shas) referrers.set(sha, (referrers.get(sha) || 0) + 1);
+    }
+    for (const { id, size, map } of maps) {
+      let bytes = size; for (const sha of shasOf.get(id)!) if (referrers.get(sha) === 1) bytes += sizes.get(sha) || 0;
+      const logicalBytes = size + map.entries.reduce((sum, [, sha]) => sum + (sizes.get(sha) || 0), 0);
+      out.set(id, { bytes, logicalBytes });
+    }
+    return out;
   };
-  const snapshotLogicalBytes = (id: string) => {
-    const self = listSnapshotMaps().find((map) => map.id === id); if (!self) return legacyBytes(id);
-    const sizes = blobSizes(); return self.size + self.map.entries.reduce((sum, [, sha]) => sum + (sizes.get(sha) || 0), 0);
+  const snapshotBytes = (id: string) => snapshotSizes().get(id)?.bytes ?? legacyBytes(id);
+  const snapshotLogicalBytes = (id: string) => snapshotSizes().get(id)?.logicalBytes ?? legacyBytes(id);
+  // Sizes a list of snapshots with one snapshotSizes() pass; legacy-layout
+  // snapshots (no map row) are sized by their copied rows.
+  const snapshotSizer = () => {
+    const all = snapshotSizes();
+    return (id: string) => all.get(id) ?? { bytes: legacyBytes(id), logicalBytes: legacyBytes(id) };
   };
   const migrateFromDb = (database: any, { createSnapshot = null as (() => void) | null, kvWinsOnRemigration = false } = {}) => {
     const storage = database?.pluginCustomStorage;
@@ -119,7 +137,7 @@ export function createPluginStorageStore(deps: Deps) {
       return { migrated: true, keys: keys.length, bytes, skipped };
     })();
   };
-  return { PREFIX, list, get, set, remove, removeAll, readAll, entriesRaw, isMigrated, migrateFromDb, snapshotTo, restoreFrom, dropSnapshot: dropSnapshotTx, gcBlobs, snapshotBytes, snapshotLogicalBytes };
+  return { PREFIX, list, get, set, remove, removeAll, readAll, entriesRaw, isMigrated, migrateFromDb, snapshotTo, restoreFrom, dropSnapshot: dropSnapshotTx, gcBlobs, snapshotBytes, snapshotLogicalBytes, snapshotSizer };
 }
 
 export const pluginStorage = createPluginStorageStore({

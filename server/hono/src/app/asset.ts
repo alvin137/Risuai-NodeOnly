@@ -2,7 +2,8 @@
 import { Hono } from "hono";
 
 import { kvGet, kvGetUpdatedAt, kvSet, db as sqliteDb } from "../utils/db.js";
-import { readInlayFile, readInlaySidecar, resolveAssetPayload, THUMB_IMAGE_EXTS, generateThumbnail, readInlayInfoPayload } from "../utils/asset.util.js";
+import { stat } from "node:fs/promises";
+import { readInlayFile, readInlaySidecar, resolveAssetPayload, THUMB_IMAGE_EXTS, readInlayInfoPayload, resolveInlayFilePath, getInlayThumbnail, inlaySourceVersion } from "../utils/asset.util.js";
 import { checkActiveSession, sessionAuthMiddleware } from "./session.js";
 
 
@@ -35,13 +36,15 @@ assetApp.get("/:hexKey", sessionAuthMiddleware, async (c) => {
       if (!sidecar || sidecar.type !== "image" || !THUMB_IMAGE_EXTS.has(sidecar.ext)) {
         return c.body(null, 404);
       }
-      const file = await readInlayFile(id);
-      if (!file) return c.body(null, 404, { 'Cache-Control': 'no-store' });
-      const etag = `"thumb-${Math.floor(file.mtimeMs)}"`;
+      const filePath = await resolveInlayFilePath(id);
+      if (!filePath) return c.body(null, 404, { 'Cache-Control': 'no-store' });
+      const fileStat = await stat(filePath);
+      const etag = `"thumb-${Math.floor(fileStat.mtimeMs)}"`;
       if (c.req.header("if-none-match") === etag) {
         return c.body(null, 304, { "Cache-Control": "public, max-age=31536000, immutable"});
       }
-      const thumb = await generateThumbnail(Buffer.from(file.buffer));
+      // Built once per source version and kept on disk (save/inlays/.thumbs).
+      const thumb = await getInlayThumbnail(id, filePath, inlaySourceVersion(fileStat));
       c.header("Content-Type", "image/webp")
       c.header("Cache-Control", "public, max-age=31536000, immutable");
       c.header("ETag", etag);
@@ -145,6 +148,12 @@ assetApp.post('/bulk-write', async (c) => {
         const entries = await c.req.json<unknown>(); // {key: string, value: base64}[]
         if(!Array.isArray(entries)){
           return c.json({ error: 'Body must be a JSON array of {key, value}' }, 400);
+        }
+        // database.bin goes through /api/write. Written here it would skip
+        // every guard and leave dbCache and the chat store describing the
+        // old one, which the next flush writes back over it.
+        if(entries.some((entry) => (entry as { key?: unknown } | null)?.key === 'database/database.bin')){
+          return c.json({ error: 'database/database.bin cannot be written through bulk-write' }, 400);
         }
         for(let i = 0; i < entries.length; i += BULK_BATCH){
             const batch = entries.slice(i, i + BULK_BATCH);

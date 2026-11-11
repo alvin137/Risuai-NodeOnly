@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { kvDel, kvList } from "../utils/db.js"
 import { savePath } from "../utils/util.js";
-import { listInlayFiles, readInlaySidecar, writeInlayFile } from "../utils/asset.util.js";
+import { ensureChatStore, fullChatStore, listInlayFiles, queueStorageOperation, readInlaySidecar, writeInlayFile } from "../utils/asset.util.js";
+import { addInlayRefCounts, archiveRowId, listArchiveMetas } from "../utils/archive.js";
 import "./asset.js";
 import { registerCrud } from "./api/crud.js";
 
@@ -98,6 +99,48 @@ api.post('/inlays/compress', async (c) => {
   });
 });
 
+
+// Which inlay images are still referenced by a chat message. The client
+// cannot answer this itself: lazy-loaded chats are placeholders with no
+// messages in the browser, and deactivated characters' chats live only in
+// their archive rows (their counts come from archive-meta, orphan rows
+// included — kept rows keep their images). Fails closed: an unreadable index
+// makes the whole request fail rather than under-count.
+api.get('/inlays/references', async (c) => {
+  try {
+    const result = await queueStorageOperation(async () => {
+      await ensureChatStore();
+      // Null-prototype map: an id such as "constructor" must still count.
+      const refCounts: Record<string, number> = Object.create(null);
+      let totalMessages = 0;
+      let chats = 0;
+      for (const charChats of fullChatStore!.values()) {
+        const list = Array.from(charChats.values());
+        chats += list.length;
+        totalMessages += addInlayRefCounts(refCounts, list);
+      }
+      let archived = 0;
+      for (const meta of listArchiveMetas()) {
+        archived++;
+        const refs = meta.inlayRefs;
+        // Fail closed: an index row without inlay counts cannot vouch
+        // for its chats, and skipping it would under-count.
+        if (!refs || typeof refs !== 'object') {
+          throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+        }
+        for (const [id, count] of Object.entries(refs)) {
+          if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
+        }
+      }
+      return { scannedAt: Date.now(), totalMessages, refCounts, sources: { chats, archived } };
+    });
+    return c.json(result);
+  } catch (err) {
+    const message = (err as Error)?.message || String(err);
+    console.warn(`[Inlay] reference scan failed: ${message}`);
+    return c.json({ error: `Inlay reference scan failed: ${message}` }, 500);
+  }
+});
 
 async function getKeysByPrefix(prefix: string): Promise<string[]> {
     if (prefix === 'inlay/') {

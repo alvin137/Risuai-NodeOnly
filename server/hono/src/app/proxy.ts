@@ -488,6 +488,117 @@ function createTimeoutController(timeoutMs: number | null) {
   };
 }
 
+// /proxy2 inactivity bound (issue #84). The total timeout above only exists
+// when the client sends risu-timeout-ms (local-network requests do; plugin
+// nativeFetch and image generation do not), so a half-open upstream or a
+// middlebox that swallowed the connection used to leave the relay — and the
+// browser reader behind it — waiting forever. This aborts the upstream fetch
+// when nothing has arrived for PROXY_IDLE_TIMEOUT_MS: armed at request start
+// (covers the pre-header silence) and re-armed on every body chunk. Generous
+// on purpose — thinking models stay silent for minutes before the first byte.
+const PROXY_IDLE_TIMEOUT_MS = 600000;
+
+function createIdleWatchdog(idleMs: number, totalSignal?: AbortSignal) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let firedIdle = false;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      firedIdle = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const onTotal = () => controller.abort();
+  totalSignal?.addEventListener("abort", onTotal, { once: true });
+  arm();
+  return {
+    signal: controller.signal,
+    idle: () => firedIdle,
+    abort: () => controller.abort(),
+    touch: arm,
+    cleanup: () => {
+      clearTimeout(timer);
+      totalSignal?.removeEventListener("abort", onTotal);
+    },
+  };
+}
+
+// The response is handed to Hono before its body streams, so the timers live
+// until the relayed body ends (done, error or the client cancelling it), not
+// until the handler returns. Every chunk calls onChunk; onEnd runs once.
+function relayBody(
+  body: ReadableStream<Uint8Array> | null,
+  { onChunk, onEnd }: { onChunk: () => void; onEnd: () => void },
+) {
+  if (!body) {
+    onEnd();
+    return null;
+  }
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    onEnd();
+  };
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          end();
+          controller.close();
+          return;
+        }
+        onChunk();
+        controller.enqueue(value);
+      } catch (error) {
+        end();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      end();
+      return reader.cancel(reason);
+    },
+  });
+}
+
+// Shared setup of both relays: total timeout, idle watchdog, and cancelling
+// the upstream request as soon as the client hangs up (Stop, closed tab) —
+// the wait before the first byte can run for minutes.
+function createProxyTimers(c: Context, timeoutMs: number | null) {
+  const timeout = createTimeoutController(timeoutMs);
+  // A client-configured total timeout longer than the default idle bound
+  // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
+  const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
+  const idle = createIdleWatchdog(idleMs, timeout.signal);
+  const clientSignal = c.req.raw.signal;
+  const onClientAbort = () => idle.abort();
+  clientSignal?.addEventListener("abort", onClientAbort, { once: true });
+  const cleanup = () => {
+    clientSignal?.removeEventListener("abort", onClientAbort);
+    idle.cleanup();
+    timeout.cleanup();
+  };
+  return {
+    idle,
+    idleMs,
+    signal: idle.signal,
+    clientGone: () => !!clientSignal?.aborted,
+    relay: (body: ReadableStream<Uint8Array> | null) =>
+      relayBody(body, { onChunk: idle.touch, onEnd: cleanup }),
+    cleanup,
+    abortMessage: () =>
+      idle.idle()
+        ? `Proxy upstream sent nothing for ${idleMs}ms`
+        : timeoutMs
+          ? `Proxy request timed out after ${timeoutMs}ms`
+          : "Proxy request aborted",
+  };
+}
+
 const reverseProxyFunc = async (c: Context, next: Next) => {
   let url = c.req.header("risu-url");
   const urlParam = url ? decodeURIComponent(url) : c.req.query("url");
@@ -496,7 +607,8 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
     return c.json({ error: "URL has no param" }, 400);
   }
   const timeoutMs = getRequestTimeoutMs(c.req.header("risu-timeout-ms"));
-  const timeout = createTimeoutController(timeoutMs);
+  const timers = createProxyTimers(c, timeoutMs);
+  let relaying = false;
   let originalResponse;
   try {
     // I hate typescript
@@ -537,7 +649,7 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
       method: c.req.method,
       headers: header,
       body: requestBody ?? null,
-      signal: timeout.signal ?? null,
+      signal: timers.signal,
     });
     // get response body as stream
     const originalBody = originalResponse.body;
@@ -557,30 +669,22 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
       headObj[k] = v;
     }
     // send response body to client
-    return new Response(originalBody, {
+    relaying = true;
+    return new Response(timers.relay(originalBody), {
       status: originalResponse.status,
       headers: headObj,
     });
   } catch (err) {
     if (err?.name === "AbortError") {
-      if (!c.res.headers) {
-        return c.json(
-          {
-            error: timeoutMs
-              ? `Proxy request timed out after ${timeoutMs}ms`
-              : "Proxy request aborted",
-          },
-          504,
-        );
-      } else {
-        return c.body(null);
-      }
+      // The client left; there is no one to send an error to.
+      if (timers.clientGone()) return c.body(null);
+      return c.json({ error: timers.abortMessage() }, 504);
     }
     console.error("[Proxy]", c.req.method, urlParam, err?.cause || err);
     next();
     return;
   } finally {
-    timeout.cleanup();
+    if (!relaying) timers.cleanup();
   }
 };
 
@@ -598,7 +702,8 @@ const reverseProxyFunc_get = async (c: Context, next: Next) => {
     );
   }
   const timeoutMs = getRequestTimeoutMs(c.req.header("risu-timeout-ms"));
-  const timeout = createTimeoutController(timeoutMs);
+  const timers = createProxyTimers(c, timeoutMs);
+  let relaying = false;
   let originalResponse;
   try {
     const header = c.req.header("risu-header")
@@ -617,7 +722,7 @@ const reverseProxyFunc_get = async (c: Context, next: Next) => {
     originalResponse = await fetch(urlParam, {
       method: "GET",
       headers: header ?? null,
-      signal: timeout.signal ?? null,
+      signal: timers.signal,
     });
     // get response body as stream
     const originalBody = originalResponse.body;
@@ -632,29 +737,21 @@ const reverseProxyFunc_get = async (c: Context, next: Next) => {
     // (compressed) Content-Length no longer matches and would truncate the
     // response. Drop it and let the body stream out chunked.
     head.delete("Content-Length");
-    return new Response(originalBody, {
+    relaying = true;
+    return new Response(timers.relay(originalBody), {
       status: originalResponse.status,
       headers: head,
     });
   } catch (err) {
     if (err?.name === "AbortError") {
-      if (!c.res.headers) {
-        return c.json(
-          {
-            error: timeoutMs
-              ? `Proxy request timed out after ${timeoutMs}ms`
-              : "Proxy request aborted",
-          },
-          504,
-        );
-      } else {
-        return c.body(null);
-      }
+      // The client left; there is no one to send an error to.
+      if (timers.clientGone()) return c.body(null);
+      return c.json({ error: timers.abortMessage() }, 504);
     }
     next();
     return;
   } finally {
-    timeout.cleanup();
+    if (!relaying) timers.cleanup();
   }
 };
 

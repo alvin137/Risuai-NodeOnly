@@ -43,7 +43,7 @@ function createSessionLock(opts: SessionLockOptions = {}) {
   const now = opts.now || Date.now;
   const MAX_TRACKED_BOOTS = 50;
 
-  let active: { id: string; lastWriteAt: number } | null = null; // { id, lastWriteAt } | null
+  let active: { id: string | null; lastWriteAt: number } | null = null; // { id, lastWriteAt } | null
   const boots = new Map<string, number>(); // sessionId -> boot timestamp (insertion-ordered)
 
   function register(id: string) {
@@ -89,6 +89,14 @@ function createSessionLock(opts: SessionLockOptions = {}) {
     return { ok: false };
   }
 
+  // After all data was replaced (RisuAI account import): every page loaded
+  // before now holds the old data, so all of them become stale, the lock
+  // holder included. A page loaded afterwards takes the lock with its first
+  // user action.
+  function revokeAll() {
+    active = { id: null, lastWriteAt: now() };
+  }
+
   function activeId() {
     return active ? active.id : null;
   }
@@ -111,7 +119,7 @@ function createSessionLock(opts: SessionLockOptions = {}) {
     return "stale";
   }
 
-  return { register, checkWrite, peek, activeId };
+  return { register, checkWrite, peek, revokeAll, activeId };
 }
 
 export { createSessionLock };

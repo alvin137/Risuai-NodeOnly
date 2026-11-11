@@ -40,7 +40,16 @@ assetManifestApp.get("/:manifestId", (c) => {
     limit: Number(c.req.query("limit")),
     search: c.req.query("search") || "",
   });
-  return page ? c.json(page) : c.json({ error: "Asset manifest not found" }, 404);
+  if (!page) return c.json({ error: "Asset manifest not found" }, 404, { "Cache-Control": "no-store" });
+  // Manifest ids are content-addressed, so a page for a given id and query
+  // never changes: let the browser keep it across reloads. The client's
+  // in-memory manifest cache is cold on every page load, and re-downloading
+  // every page over a remote link is what made chat entry slow. The page JSON
+  // shape is part of the manifest format — bump MANIFEST_FORMAT_VERSION (the
+  // client sends it as `v`) when changing it, so stale cached pages are never
+  // read by newer code. `private`: the route is auth-gated, so only the
+  // browser may keep it.
+  return c.json(page, 200, { "Cache-Control": "private, max-age=31536000, immutable" });
 });
 
 assetManifestApp.post("/resolve", async (c) => {

@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { decodeRisuSave, encodeRisuSaveLegacy, isHex, normalizeJSON, calculateHash } from "../../utils/util";
 import { kvGet, kvSet } from "../../utils/db";
 import { applyPatch } from "fast-json-patch";
-import { dbCache, saveTimers, SAVE_INTERVAL, queueStorageOperation, ensureDatabaseCache, persistDbCacheWithChats, createBackupAndRotate, computeBufferEtag, setDbetag, getDbetag, findChatInternalFieldOps, clearPersistFailure, recordPersistFailure, currentPersistWarning } from "../../utils/asset.util";
+import { dbCache, saveTimers, SAVE_INTERVAL, queueStorageOperation, ensureDatabaseCache, persistDbCacheWithChats, createBackupAndRotate, computeBufferEtag, setDbetag, getDbetag, findChatInternalFieldOps, clearPersistFailure, recordPersistFailure, currentPersistWarning, forgetListedChatPosts, retryDatabasePersistLater, getLastDbPersistMs } from "../../utils/asset.util";
+import { findArchiveConflicts } from "../../utils/archive.js";
 import { checkActiveSession } from "../session";
 import { createPatchHashCache, decodePointerSegment } from "../../utils/patch-hash-cache.js";
 import { clonePatchSnapshot } from "../../utils/patch-selective-clone.js";
@@ -14,6 +15,30 @@ export const patchApp = new Hono();
 // Configuration flags for patch-based sync
 const enablePatchSync = true;
 export const databasePatchHashCache = createPatchHashCache(calculateHash);
+
+// Per-root-key and per-character hashes of a client-view database, in the
+// hex form RisuSavePatcher.describeHashMismatch compares against its own
+// baseline. Characters are keyed by chaId (or `#index` when missing); the
+// first occurrence of a repeated id wins and the repeats are listed so the
+// client sees a stable pair instead of a last-writer-wins collision.
+export function databaseHashDiagnostics(databaseObject: any) {
+  const keyHashes: Record<string, string> = {};
+  for (const [key, value] of Object.entries(databasePatchHashCache.keyHashes(databaseObject))) {
+    keyHashes[key] = value.toString(16);
+  }
+  const characterHashes: Record<string, string> = {};
+  const duplicateCharIds: string[] = [];
+  const characters = Array.isArray(databaseObject?.characters) ? databaseObject.characters : [];
+  characters.forEach((character: any, index: number) => {
+    const id = typeof character?.chaId === "string" && character.chaId ? character.chaId : `#${index}`;
+    if (Object.prototype.hasOwnProperty.call(characterHashes, id)) {
+      duplicateCharIds.push(id);
+      return;
+    }
+    characterHashes[id] = calculateHash(character).toString(16);
+  });
+  return { keyHashes, characterHashes, duplicateCharIds };
+}
 const PLUGIN_STORAGE_POINTER = "/pluginCustomStorage";
 const PLUGIN_STORAGE_KV_OPS = new Set(["add", "replace", "remove"]);
 function partitionPluginStorageOps(input: unknown) {
@@ -50,8 +75,18 @@ patchApp.post("", async(c) => {
   if (!isHex(filePath))
     return c.json({error: 'Invalid file path'}, 400);
 
+  // Stage timings for the client's save dashboard (see saveMetrics.ts).
+  const patchStartedAt = performance.now();
   try {
     return await queueStorageOperation(async () => {
+      const timings: Record<string, number> = { queueMs: Math.round(performance.now() - patchStartedAt) };
+      let stageAt = performance.now();
+      const lap = () => {
+        const now = performance.now();
+        const ms = Math.round(now - stageAt);
+        stageAt = now;
+        return ms;
+      };
       const decodedKey = Buffer.from(filePath, "hex").toString("utf-8");
       
       if (!dbCache[filePath]) {
@@ -120,18 +155,41 @@ patchApp.post("", async(c) => {
       }
     };
     
+    lap();
     const serverHash = decodedKey === "database/database.bin"
       ? databasePatchHashCache.hash(dbCache[filePath]).toString(16)
       : calculateHash(dbCache[filePath]).toString(16);
+    timings.hashMs = lap();
 
     if (expectedHash !== serverHash) {
-      console.log(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
+      console.warn(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
       let currentEtag = undefined;
+      // Per-key hashes let the client name the diverged root keys and
+      // characters (see RisuSavePatcher.describeHashMismatch). Only
+      // computed on this rare path; hashing cost is bounded by one
+      // full-document hash.
+      let diagnostics: ReturnType<typeof databaseHashDiagnostics> | undefined;
       if (decodedKey === "database/database.bin") {
-        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
-        setDbetag(currentEtag);
+        // Encode failure must not upgrade this 409 into a 500.
+        try {
+          currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+          setDbetag(currentEtag);
+        } catch {}
+        try {
+          diagnostics = databaseHashDiagnostics(dbCache[filePath]);
+        } catch {
+          diagnostics = undefined;
+        }
       }
-      return c.json({error: "Hash mismatch", currentEtag}, 409);
+      return c.json({
+        error: "Hash mismatch - data out of sync",
+        code: "HASH_MISMATCH",
+        currentEtag,
+        serverHash,
+        keyHashes: diagnostics?.keyHashes,
+        characterHashes: diagnostics?.characterHashes,
+        duplicateCharIds: diagnostics?.duplicateCharIds,
+      }, 409);
     }
     
     if (Array.isArray(patch) && patch.length === 0) {
@@ -177,15 +235,36 @@ patchApp.post("", async(c) => {
           currentEtag,
         }, 409);
       }
+      // Deactivated-character guard: a chaId lives either in `characters`
+      // or in `nodeOnlyArchivedCharacters`, never both; and a character
+      // that returns from the archive must have had its chats registered
+      // by /activate in this process, otherwise persist would write
+      // bodiless `_stub` chats. 409 so the client re-activates/rebases.
+      const archiveConflict = findArchiveConflicts(previous, next, patch);
+      if (archiveConflict) {
+        console.warn(`[Patch] Rejected: ${archiveConflict}`);
+        let currentEtag;
+        try {
+          currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(previous)));
+          setDbetag(currentEtag);
+        } catch {}
+        return c.json({
+          error: `Patch rejected: ${archiveConflict}`,
+          code: "ARCHIVE_GUARD_REJECTED",
+          currentEtag,
+        }, 409);
+      }
       databasePatchHashCache.update(previous, next, patch);
     }
     dbCache[filePath] = next;
+    if (decodedKey === "database/database.bin") forgetListedChatPosts(next);
     applyPluginKvOps();
 
     if (saveTimers[filePath]) {
       clearTimeout(saveTimers[filePath]);
     }
     saveTimers[filePath] = setTimeout(async () => {
+      let failed = false;
       try {
         if (decodedKey === "database/database.bin") {
           await persistDbCacheWithChats(filePath, decodedKey);
@@ -213,24 +292,34 @@ patchApp.post("", async(c) => {
       } catch (error) {
         console.error(`Error saving ${decodedKey}:`, error);
         recordPersistFailure(error, `patch:${decodedKey}`);
+        failed = true;
       } finally {
         delete saveTimers[filePath];
       }
+      if (failed && decodedKey === "database/database.bin") retryDatabasePersistLater("patch");
     }, SAVE_INTERVAL);
+
+    timings.applyMs = lap();
 
     if (decodedKey === "database/database.bin") {
       setDbetag(computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]))));
     }
+    timings.etagMs = lap();
+    timings.totalMs = Math.round(performance.now() - patchStartedAt);
+    const lastPersistMs = getLastDbPersistMs();
+    if (lastPersistMs !== null) timings.lastPersistMs = lastPersistMs;
 
     const responsePayload: {
       success: boolean;
       appliedOperations: number;
       etag: string | null | undefined;
+      timings: Record<string, number>;
       persistWarning?: ReturnType<typeof currentPersistWarning>;
     } = {
       success: true,
       appliedOperations: result.length + pluginKvOps.length,
       etag: decodedKey === "database/database.bin" ? getDbetag() : undefined,
+      timings,
     };
 
     const persistWraning = currentPersistWarning();

@@ -4,6 +4,7 @@ import { logger } from "hono/logger";
 import { compress } from "hono/compress";
 import { bodyLimit } from "hono/body-limit";
 import { verify } from "hono/jwt";
+import { HTTPException } from "hono/http-exception";
 import api from "./api.js";
 import {
   cleanupJob,
@@ -46,6 +47,8 @@ import { jwtSecret, savePath } from "../utils/util.js";
 import { assetManifestApp } from "./api/asset-manifests.js";
 import { pluginStorageApp } from "./api/plugin-storage.js";
 import { serverFeaturesApp } from "./api/server-features.js";
+import { charactersApp } from "./api/characters.js";
+import { risuAccountApp } from "./api/risu-account.js";
 
 const app = new Hono();
 
@@ -67,6 +70,9 @@ app.use("*", async (c, next) => {
 });
 
 app.onError((err, c) => {
+  // Deliberate HTTP answers thrown from helpers (the account-import write
+  // lock) keep their status and body instead of becoming a generic 500.
+  if (err instanceof HTTPException) return err.getResponse();
   serverLogger.error(`${c.req.method} ${c.req.path}`, err);
   return c.json({ error: "Internal Server Error" }, 500);
 });
@@ -132,6 +138,8 @@ api.route("/model-preset", modelPresetApp);
 api.route("/logs", serverLogsApp);
 api.route("/asset-manifests", assetManifestApp);
 api.route("/plugin-storage", pluginStorageApp);
+api.route("/characters", charactersApp);
+api.route("/risu-account", risuAccountApp);
 api.route("/", serverFeaturesApp);
 api.route("/", loginApp);
 modelJobs.registerRoutes(app);

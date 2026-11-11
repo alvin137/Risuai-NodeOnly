@@ -8,6 +8,8 @@ import {
   statfs,
   writeFile,
   unlink,
+  rename,
+  rm,
 } from "node:fs/promises";
 import {
   existsSync,
@@ -36,6 +38,13 @@ import {
   snapshotFootprint,
   db as sqliteDb,
 } from "./db";
+import { statSync } from "node:fs";
+import * as upstreamPluginStorage from "./upstream-plugin-storage.js";
+import {
+  archivedStubsOf,
+  findUnmergedArchivedChats,
+  restoreArchivedChatsForDisk,
+} from "./archive.js";
 import { randomUUID } from "node:crypto";
 import type { character, Chat, Database } from "../types/database.types";
 import { createAssetManifestStore } from "./asset-manifest-store.js";
@@ -66,6 +75,10 @@ const inlayDir = path.join(savePath, "inlays");
 const inlayMigrationMarker = path.join(inlayDir, ".migrated_to_fs");
 
 export let fullChatStore: Map<string, Map<string, Chat>> | null = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
+// chaId → archivedAt of characters activated in this process whose return to
+// `characters` the client has not saved yet. Their chats live only in
+// fullChatStore until then, so initChatStore carries them over (see there).
+export const pendingActivations = new Map<string, number>();
 
 // ETag for database.bin
 let dbEtag: string | null = null;
@@ -80,6 +93,8 @@ const ASSET_PREFIXES = [
   "inlay_meta/",
   "inlay_info/",
   "coldstorage/",
+  "archive/",
+  "archive-meta/",
 ];
 // Slightly above 2GB BLOB ceiling — better-sqlite3 throws RangeError near INT_MAX.
 const BLOB_INT_MAX = 2 * 1024 * 1024 * 1024 - 1;
@@ -288,12 +303,22 @@ export function writeInlayFileSync(
 async function deleteInlayRawFile(id: string) {
   const filePath = await resolveInlayFilePath(id);
   if (!filePath) return;
+  const fileStat = await stat(filePath).catch(() => null);
+  if (fileStat)
+    await unlink(getInlayThumbPath(id, inlaySourceVersion(fileStat))).catch(
+      () => {},
+    );
   await unlink(filePath).catch(() => {});
 }
 
 function deleteInlayRawFileSync(id: string) {
   const filePath = resolveInlayFilePathSync(id);
   if (!filePath) return;
+  try {
+    unlinkSync(getInlayThumbPath(id, inlaySourceVersion(statSync(filePath))));
+  } catch {
+    // ignore
+  }
   try {
     unlinkSync(filePath);
   } catch {
@@ -315,7 +340,7 @@ function deleteInlayFileSync(id: string) {
   }
 }
 
-async function resolveInlayFilePath(id: string) {
+export async function resolveInlayFilePath(id: string) {
   if (!isSafeInlayId(id)) return null;
   const sidecar = await readInlaySidecar(id);
   if (sidecar) {
@@ -400,6 +425,55 @@ export function getInlaySidecarPath(id: string) {
   return p;
 }
 
+// Derived thumbnails live in a subfolder (inlay scans only look at files; the
+// import swap replaces the whole inlay folder, cache included). A thumbnail is
+// named after the exact source version it was built from, so a cache hit can
+// never be stale; removing a source file removes its version's thumbnail.
+const inlayThumbDir = path.join(inlayDir, ".thumbs");
+
+export function inlaySourceVersion(fileStat: { mtimeMs: number; size: number }) {
+  return `${Math.floor(fileStat.mtimeMs)}-${fileStat.size}`;
+}
+
+function getInlayThumbPath(id: string, version: string) {
+  if (!isSafeInlayId(id)) throw new Error(`Invalid inlay id: ${id}`);
+  const p = path.join(inlayThumbDir, `${id}.${version}.webp`);
+  assertInsideInlayDir(p);
+  return p;
+}
+
+// sharp works off the event loop, but builds are still serialized so a
+// request queued behind a build of the same thumbnail finds it cached
+// instead of building it again.
+let thumbnailQueue: Promise<unknown> = Promise.resolve();
+
+export async function getInlayThumbnail(
+  id: string,
+  sourcePath: string,
+  version: string,
+): Promise<Buffer> {
+  const thumbPath = getInlayThumbPath(id, version);
+  const readCached = () => readFile(thumbPath).catch(() => null);
+  const cached = await readCached();
+  if (cached) return cached;
+  const build = thumbnailQueue.then(async () => {
+    const fresh = await readCached();
+    if (fresh) return fresh;
+    const thumb = await generateThumbnail(await readFile(sourcePath));
+    const tmpPath = `${thumbPath}.tmp`;
+    try {
+      await mkdir(inlayThumbDir, { recursive: true });
+      await writeFile(tmpPath, thumb);
+      await rename(tmpPath, thumbPath);
+    } finally {
+      await rm(tmpPath, { force: true });
+    }
+    return thumb;
+  });
+  thumbnailQueue = build.catch(() => {});
+  return await build;
+}
+
 export async function ensureInlayDir() {
   await mkdir(inlayDir, { recursive: true });
 }
@@ -419,8 +493,22 @@ export function computeBufferEtag(buffer: Buffer) {
   return hasher.update(buffer).digest("hex");
 }
 
-function computeDatabaseEtagFromObject(databaseObject: Database) {
+export function computeDatabaseEtagFromObject(databaseObject: Database) {
   return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
+}
+
+// Disk shape of a client-view database: chats merged back from
+// fullChatStore and asset arrays hydrated from their manifests.
+export function hydrateDatabaseForDisk(strippedDb: any) {
+  return hydrateAssetManifests(reassembleFullDb(strippedDb), assetManifestStore);
+}
+
+// Client view of a full database: chats as stubs, asset arrays as manifest
+// descriptors (`reconcile` reuses the live manifest when unchanged).
+export function stripDatabaseForClient(dbObj: any) {
+  return stripAssetManifests(stripChatsFromDb(dbObj), assetManifestStore, {
+    activate: "reconcile",
+  }).db;
 }
 
 let storageOperationQueue = Promise.resolve();
@@ -477,10 +565,29 @@ function encodeDataUri(buffer: Buffer, mime: string) {
   return `data:${mime || "application/octet-stream"};base64,${Buffer.from(buffer).toString("base64")}`;
 }
 
+// The flush that took the persist timer, while it is still writing.
+let dbFlushInFlight: Promise<void> | null = null;
+
 export async function flushPendingDb() {
-  if (saveTimers[DB_HEX_KEY]) {
-    clearTimeout(saveTimers[DB_HEX_KEY]);
-    delete saveTimers[DB_HEX_KEY];
+  // /api/read and export flush outside the storage queue. A flush that
+  // finds the timer already taken must wait for that write: a cold load
+  // right after would otherwise read the disk from before it.
+  while (dbFlushInFlight) await dbFlushInFlight.catch(() => {});
+  if (!saveTimers[DB_HEX_KEY]) return;
+  const flush = writePendingDb();
+  dbFlushInFlight = flush;
+  try {
+    await flush;
+  } finally {
+    if (dbFlushInFlight === flush) dbFlushInFlight = null;
+  }
+}
+
+async function writePendingDb() {
+  clearTimeout(saveTimers[DB_HEX_KEY]);
+  delete saveTimers[DB_HEX_KEY];
+  const cold = !dbCache[DB_HEX_KEY];
+  try {
     if (dbCache[DB_HEX_KEY]) {
       await persistDbCacheWithChats(DB_HEX_KEY, "database/database.bin");
     } else if (fullChatStore && fullChatStore.size > 0) {
@@ -493,10 +600,45 @@ export async function flushPendingDb() {
           "database/database.bin",
           Buffer.from(encodeRisuSaveLegacy(fullDb)),
         );
+        clearPersistFailure();
       }
     }
-    createBackupAndRotate();
+  } catch (error) {
+    // The timer was the only record that memory is ahead of disk.
+    if (cold) retryColdPersistLater("flush");
+    else retryDatabasePersistLater("flush");
+    throw error;
   }
+  createBackupAndRotate();
+}
+
+// A failed persist used to drop its timer, so nothing wrote the pending
+// changes again until the next edit (and a restart lost them). Try again
+// later while the cache still holds them. A guard that refused to persist
+// drops dbCache on purpose; then there is nothing to retry, and a no-op
+// "success" must not clear the failure it recorded.
+const PERSIST_RETRY_MS = process.env.POCKETRISU_PERSIST_RETRY_MS
+  ? Number(process.env.POCKETRISU_PERSIST_RETRY_MS)
+  : 30_000; // override for tests
+export function retryDatabasePersistLater(source: string) {
+  if (!dbCache[DB_HEX_KEY] || saveTimers[DB_HEX_KEY]) return;
+  scheduleDatabasePersist(`${source}:retry`, PERSIST_RETRY_MS);
+}
+
+// The same for a write of the chat store with no dbCache (right after a
+// restart or an import): the store is still ahead of disk. The timer is the
+// record of that — the next flush writes again, a cold load's included,
+// which then fails rather than rebuild the store without those bodies — and
+// it also retries on its own.
+export function retryColdPersistLater(source: string) {
+  if (saveTimers[DB_HEX_KEY]) return;
+  const timer: NodeJS.Timeout = setTimeout(() => {
+    queueStorageOperation(async () => {
+      if (saveTimers[DB_HEX_KEY] !== timer) return;
+      await flushPendingDb();
+    }).catch((error) => console.error(`[${source}] Retry failed:`, error));
+  }, PERSIST_RETRY_MS);
+  saveTimers[DB_HEX_KEY] = timer;
 }
 
 async function readInlayLegacyInfo(id: string) {
@@ -616,7 +758,7 @@ export async function ensureChatStore() {
   const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
     createBackup: true,
   });
-  initChatStore(dbObj);
+  await initChatStoreFromDisk(dbObj);
 }
 
 // Stub metadata fields a JSON Patch may legitimately touch on a `chats[i]`
@@ -746,6 +888,13 @@ export function findStubFlagLossChats(fullDb: Database) {
   return losses;
 }
 
+// Duration of the last successful debounced database write, reported with
+// /api/patch responses for the client's save dashboard.
+let lastDbPersistMs: number | null = null;
+export function getLastDbPersistMs() {
+  return lastDbPersistMs;
+}
+
 /**
  * Persist dbCache to disk with full chats merged back in.
  */
@@ -755,11 +904,9 @@ export async function persistDbCacheWithChats(
 ) {
   const strippedDb = dbCache[filePath];
   if (!strippedDb) return;
+  const persistStartedAt = performance.now();
   await ensureChatStore();
-  const fullDb = hydrateAssetManifests(
-    reassembleFullDb(strippedDb as Database),
-    assetManifestStore,
-  );
+  let fullDb = hydrateDatabaseForDisk(strippedDb as Database);
   // Disk protection guard: abort persist when reassemble produced metadata-only
   // chats. Writing them would lock the loss in (next /api/read returns the
   // stripped chat with no `_stub`, so hydration never re-merges fullChatStore).
@@ -779,6 +926,24 @@ export async function persistDbCacheWithChats(
       recordPersistFailure(err, "persistDbCacheWithChats:stub-flag-loss");
       delete dbCache[filePath];
       throw err;
+    }
+    // A character that came back from the archive without its chats
+    // registered in this process (e.g. server restarted in between) still
+    // has bodiless `_stub` chats after reassembly. Its payload is intact
+    // in kv: fill them from there instead of writing stubs over them.
+    // Refusing the whole persist instead left every save failing with no
+    // way out for the user. Only an unreadable row still aborts.
+    if (findUnmergedArchivedChats(fullDb).length > 0) {
+      try {
+        fullDb = await restoreArchivedChatsForDisk(fullDb, "persist");
+      } catch (error) {
+        const err = new Error(
+          `persist aborted: a deactivated character's archive row is unreadable — ${(error as Error)?.message || error}`,
+        );
+        recordPersistFailure(err, "persistDbCacheWithChats:archive-unreadable");
+        delete dbCache[filePath];
+        throw err;
+      }
     }
   }
   const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
@@ -801,14 +966,16 @@ export async function persistDbCacheWithChats(
   // would resurrect the cleared values until the next /api/read.
   if (decodedKey === "database/database.bin") {
     initChatStore(fullDb);
+    lastDbPersistMs = Math.round(performance.now() - persistStartedAt);
   }
 }
 
-export function scheduleDatabasePersist(source = "database") {
+export function scheduleDatabasePersist(source = "database", delay = SAVE_INTERVAL) {
   if (saveTimers[DB_HEX_KEY]) clearTimeout(saveTimers[DB_HEX_KEY]);
-  const timer = setTimeout(() => {
+  const timer: NodeJS.Timeout = setTimeout(() => {
     queueStorageOperation(async () => {
       if (saveTimers[DB_HEX_KEY] !== timer) return;
+      let failed = false;
       try {
         await persistDbCacheWithChats(DB_HEX_KEY, DB_BLOB_KEY);
         clearPersistFailure();
@@ -817,11 +984,13 @@ export function scheduleDatabasePersist(source = "database") {
       } catch (error) {
         recordPersistFailure(error, source);
         console.error(`[${source}] Database persist failed:`, error);
+        failed = true;
       } finally {
         if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
       }
+      if (failed) retryDatabasePersistLater(source);
     }).catch((error) => console.error(`[${source}] Storage queue failed:`, error));
-  }, SAVE_INTERVAL);
+  }, delay);
   saveTimers[DB_HEX_KEY] = timer;
 }
 
@@ -861,7 +1030,9 @@ function chatToStub(chat: Chat) {
  * reproduce the hybrid on disk.
  */
 export function initChatStore(dbObj: Database) {
+  const previous = fullChatStore;
   fullChatStore = new Map();
+  carryPendingActivations(previous, dbObj);
   if (!dbObj?.characters) return;
   for (const char of dbObj.characters) {
     if (!char?.chaId || !char.chats) continue;
@@ -885,6 +1056,104 @@ export function initChatStore(dbObj: Database) {
       fullChatStore.set(char.chaId, charChats);
     }
   }
+  carryUnlistedChatPosts(previous, dbObj);
+}
+
+// Chat bodies posted while the database did not list the chat: a chat (or a
+// character) created on the client reaches the server before the patch that
+// adds its entry. Every store rebuild — a persist, a full write, a cold load —
+// keeps only listed chats, and disk has no copy of these, so carry them across
+// until the database lists them. A post the entry never follows (the chat was
+// deleted first) is forgotten after UNLISTED_CHAT_POST_TTL_MS.
+const unlistedChatPosts = new Map<string, { chaId: string; chatId: string; at: number }>();
+const UNLISTED_CHAT_POST_TTL_MS = 10 * 60 * 1000;
+
+function isChatListed(dbObj: any, chaId: string, chatId: string) {
+  const char = Array.isArray(dbObj?.characters)
+    ? dbObj.characters.find((c: any) => c?.chaId === chaId)
+    : null;
+  return Array.isArray(char?.chats) && char.chats.some((chat: any) => chat?.id === chatId);
+}
+
+export function recordChatPost(chaId: string, chatId: string) {
+  if (isChatListed(dbCache[DB_HEX_KEY], chaId, chatId)) return;
+  unlistedChatPosts.set(`${chaId}\0${chatId}`, { chaId, chatId, at: Date.now() });
+}
+
+// Once the database lists a posted chat, its body is persisted like any other
+// one. A delete that follows before the next rebuild must not find the post
+// still on record and carry the deleted body across it.
+export function forgetListedChatPosts(dbObj: any) {
+  if (unlistedChatPosts.size === 0) return;
+  for (const [key, post] of unlistedChatPosts) {
+    if (isChatListed(dbObj, post.chaId, post.chatId)) unlistedChatPosts.delete(key);
+  }
+}
+
+function carryUnlistedChatPosts(previous: Map<string, Map<string, Chat>> | null, dbObj: any) {
+  if (unlistedChatPosts.size === 0) return;
+  const now = Date.now();
+  // A deactivated character's chats are carryPendingActivations' business.
+  const archived = new Set(archivedStubsOf(dbObj).map((s) => s.chaId));
+  for (const [key, post] of unlistedChatPosts) {
+    if (now - post.at > UNLISTED_CHAT_POST_TTL_MS || isChatListed(dbObj, post.chaId, post.chatId)) {
+      unlistedChatPosts.delete(key);
+      continue;
+    }
+    const body = previous?.get(post.chaId)?.get(post.chatId);
+    if (!body || archived.has(post.chaId)) continue;
+    if (!fullChatStore!.has(post.chaId)) fullChatStore!.set(post.chaId, new Map());
+    fullChatStore!.get(post.chaId)!.set(post.chatId, body);
+  }
+}
+
+// An activated character's chats are registered here before the client's save
+// puts the character back into `characters`. A store rebuild in between (any
+// persist) would drop them: the save that returns the character is then
+// refused as "returned from the archive without activation", and chat bodies
+// posted meanwhile are lost. Keep them while the character is still off the
+// list and its archive stub is the version that was activated; forget the
+// activation once it is listed or the stub is gone or replaced.
+function carryPendingActivations(previous: Map<string, Map<string, Chat>> | null, dbObj: any) {
+  if (pendingActivations.size === 0) return;
+  const listed = new Set(
+    (Array.isArray(dbObj?.characters) ? dbObj.characters : [])
+      .map((c: any) => c?.chaId)
+      .filter(Boolean),
+  );
+  const stubAt = new Map(archivedStubsOf(dbObj).map((s) => [s.chaId, s.archivedAt]));
+  for (const [chaId, archivedAt] of pendingActivations) {
+    if (listed.has(chaId) || stubAt.get(chaId) !== archivedAt) {
+      pendingActivations.delete(chaId);
+      continue;
+    }
+    const chats = previous?.get(chaId);
+    if (chats) fullChatStore!.set(chaId, chats);
+  }
+}
+
+/**
+ * initChatStore for a database just decoded from disk. A reactivated
+ * character can sit on disk with bodiless `_stub` chats whose bodies only its
+ * archive rows hold; restore them before anything reads the store, or a chat
+ * opened before the next save loads empty and the edit that follows replaces
+ * the history for good. A failure here only logs: the app must still load,
+ * and the persist path refuses on its own when a row is unreadable.
+ * Returns the database the store was built from.
+ */
+export async function initChatStoreFromDisk(dbObj: any) {
+  let db = dbObj;
+  if (findUnmergedArchivedChats(dbObj).length > 0) {
+    try {
+      db = await restoreArchivedChatsForDisk(dbObj, "load");
+    } catch (error) {
+      console.warn(
+        `[Archive] load: could not restore chats from archive rows: ${(error as Error)?.message || error}`,
+      );
+    }
+  }
+  initChatStore(db);
+  return db;
 }
 
 /**
@@ -905,7 +1174,7 @@ export function stripChatsFromDb(dbObj: Database) {
  * Reassemble a full database from a stripped DB + fullChatStore.
  * Replaces stubs with full chats from the store. Returns a new object.
  */
-function mergeChatStubWithFullChat(stub: any, fullChat: any) {
+export function mergeChatStubWithFullChat(stub: any, fullChat: any) {
   if (!fullChat) {
     return stub;
   }
@@ -954,7 +1223,7 @@ export function reassembleFullDb(strippedDb: Database) {
 
 // ─── Chat runtime lazy load helpers ─────────────────────────────────────────
 
-function assignMissingChatIds(dbObj: any) {
+export function assignMissingChatIds(dbObj: any) {
   let changed = false;
   if (!dbObj?.characters) return changed;
   for (const char of dbObj.characters) {
@@ -966,6 +1235,40 @@ function assignMissingChatIds(dbObj: any) {
     }
   }
   return changed;
+}
+
+// Character and chat ids made unique the way the browser's assignIds
+// (src/ts/bootstrap.ts) does it — one set over every chaId and chat id, in
+// order, the first occurrence keeps its id — but here, on the full decoded
+// database, where each chat still carries its body. The browser renaming a
+// duplicate on its own left the server's body under the old id: the chat
+// opened empty and the next save dropped the body from disk (and two chats
+// sharing an id inside one character shared one body on the server). Once
+// this has run and persisted, the browser finds nothing to rename.
+function dedupeCharacterAndChatIds(dbObj: any) {
+  const renamed: string[] = [];
+  if (!Array.isArray(dbObj?.characters)) return renamed;
+  const seen = new Set<string>();
+  for (const char of dbObj.characters) {
+    if (!char || typeof char !== "object") continue;
+    if (!char.chaId || seen.has(char.chaId)) {
+      const next = randomUUID();
+      if (char.chaId) renamed.push(`character ${char.chaId} → ${next}`);
+      char.chaId = next;
+    }
+    seen.add(char.chaId);
+    if (!Array.isArray(char.chats)) continue;
+    for (const chat of char.chats) {
+      if (!chat || typeof chat !== "object") continue;
+      if (!chat.id || seen.has(chat.id)) {
+        const next = randomUUID();
+        if (chat.id) renamed.push(`chat ${char.chaId}/${chat.id} → ${next}`);
+        chat.id = next;
+      }
+      seen.add(chat.id);
+    }
+  }
+  return renamed;
 }
 
 export function isInvalidBackupPathSegment(name: string) {
@@ -1205,6 +1508,109 @@ export function restoreColdStorageCharactersInDb(dbObj: Database) {
   return result;
 }
 
+// Upstream keeps v3 pluginStorage values in cold storage: cad8595a leaves a
+// key -> cold id map in pluginCustomStorage._coldplugin, and 68b5d032c
+// (v2026.10.210+) a _coldpluginIndex pointer to one index item. Fold both back
+// into plain keys so pluginStorage.migrateFromDb moves them into kv (see
+// upstream-plugin-storage.ts). Cold storage KV entries are never deleted.
+// What cannot be restored is recorded in nodeOnlyPluginStorageRecovery,
+// outside the plugin key space, so a reserved key never reaches a plugin or
+// an export to upstream, where it would be read as a live pointer.
+const PLUGIN_STORAGE_RECOVERY_KEY = "nodeOnlyPluginStorageRecovery";
+
+function readColdPluginItem(coldId: string) {
+  try {
+    const entry = readColdStorageJsonEntry(coldId, { migrateLegacy: true });
+    return entry ? entry.coldData : undefined;
+  } catch (err) {
+    console.error(
+      `[ColdStorage] plugin storage item ${coldId} could not be read:`,
+      (err as Error).message,
+    );
+    throw err;
+  }
+}
+
+function appendPluginStorageRecovery(dbObj: any, record: unknown) {
+  const existing = Array.isArray(dbObj[PLUGIN_STORAGE_RECOVERY_KEY])
+    ? dbObj[PLUGIN_STORAGE_RECOVERY_KEY]
+    : [];
+  dbObj[PLUGIN_STORAGE_RECOVERY_KEY] = [...existing, record];
+}
+
+function logPluginStorageRestore(
+  action: string,
+  result: { restored: number; failed: number },
+) {
+  if (result.restored > 0) {
+    console.info(
+      `[ColdStorage] ${action} ${result.restored} plugin storage key(s) from cold storage`,
+    );
+  }
+  if (result.failed > 0) {
+    console.error(
+      `[ColdStorage] ${result.failed} plugin storage item(s) could not be restored; details are kept in ${PLUGIN_STORAGE_RECOVERY_KEY}. Cold storage KV data is preserved.`,
+    );
+  }
+}
+
+function restoreColdPluginStorageInDb(dbObj: any) {
+  const storage = dbObj?.pluginCustomStorage;
+  if (!upstreamPluginStorage.hasReservedKeys(storage)) return null;
+  const resolved = upstreamPluginStorage.resolveUpstreamPluginStorage(storage, {
+    readCold: readColdPluginItem,
+    isPresent: (key) => Object.prototype.hasOwnProperty.call(storage, key),
+    source: "database",
+  });
+  for (const key of upstreamPluginStorage.RESERVED_KEYS) delete storage[key];
+  for (const [key, value] of resolved.assign) {
+    // defineProperty keeps a "__proto__" key an own property.
+    Object.defineProperty(storage, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (resolved.record) appendPluginStorageRecovery(dbObj, resolved.record);
+  return resolved;
+}
+
+// Builds that did not know the index layout moved upstream's reserved keys
+// into kv as ordinary plugin keys (the pointer string, and _coldplugin
+// breadcrumbs). Resolve them the same way, once: the values already in kv are
+// live and win over the cold copies.
+function recoverLeakedPluginStorageKeys(dbObj: any) {
+  const leaked: Record<string, unknown> = {};
+  for (const key of upstreamPluginStorage.RESERVED_KEYS) {
+    let value = null;
+    try {
+      value = pluginStorage.get(key);
+    } catch (err) {
+      console.error(
+        `[PluginStorage] Reserved key "${key}" in kv could not be read:`,
+        (err as Error).message,
+      );
+    }
+    if (value !== null && value !== undefined) leaked[key] = value;
+  }
+  if (Object.keys(leaked).length === 0) return null;
+
+  createBackupAndRotate({ force: true });
+  const present = new Set(pluginStorage.list().map((entry) => entry.key));
+  const resolved = upstreamPluginStorage.resolveUpstreamPluginStorage(leaked, {
+    readCold: readColdPluginItem,
+    isPresent: (key) => present.has(key),
+    source: "leaked-kv",
+  });
+  sqliteDb.transaction(() => {
+    for (const [key, value] of resolved.assign) pluginStorage.set(key, value);
+    for (const key of Object.keys(leaked)) pluginStorage.remove(key);
+  })();
+  if (resolved.record) appendPluginStorageRecovery(dbObj, resolved.record);
+  return resolved;
+}
+
 function isColdStorageChat(chat: Chat) {
   return chat?.message?.[0]?.data?.startsWith(COLD_STORAGE_HEADER);
 }
@@ -1282,15 +1688,6 @@ export async function decodeDatabaseWithPersistentChatIds(
   const dbObj = normalizeJSON(await decodeRisuSave(raw));
   let needsPersist = false;
 
-  const pluginMigration = pluginStorage.migrateFromDb(dbObj, {
-    createSnapshot: () => createBackupAndRotate({ force: true }),
-    kvWinsOnRemigration: true,
-  });
-  if (pluginMigration.migrated) {
-    dbObj.pluginCustomStorage = {};
-    needsPersist = true;
-  }
-
   const hadMissingIds = assignMissingChatIds(dbObj);
   if (hadMissingIds) needsPersist = true;
 
@@ -1304,6 +1701,16 @@ export async function decodeDatabaseWithPersistentChatIds(
   const coldRestoreResult = restoreColdStorageCharactersInDb(dbObj);
   if (coldRestoreResult.restored > 0 || coldRestoreResult.failed > 0)
     needsPersist = true;
+
+  // After the cold-storage restore: it replaces restored characters' chats
+  // wholesale and may bring duplicate or missing ids back.
+  const renamedIds = dedupeCharacterAndChatIds(dbObj);
+  if (renamedIds.length > 0) {
+    needsPersist = true;
+    console.warn(
+      `[Load] Renamed ${renamedIds.length} duplicate character/chat id(s), keeping each chat's content: ${renamedIds.slice(0, 5).join(", ")}`,
+    );
+  }
   if (coldRestoreResult.failed > 0) {
     console.error(
       `[ColdStorage] ${coldRestoreResult.failed} character(s) could not be restored and were converted to safe blank characters. Cold storage KV data is preserved.`,
@@ -1311,6 +1718,40 @@ export async function decodeDatabaseWithPersistentChatIds(
     for (const name of coldRestoreResult.failedNames) {
       console.error(`[ColdStorage]   - "${name}"`);
     }
+  }
+
+  // Same one-time path for upstream's cold-storage-backed plugin storage.
+  // Must run before the kv split below so the restored values move with it.
+  const coldPluginResult = restoreColdPluginStorageInDb(dbObj);
+  if (coldPluginResult) {
+    needsPersist = true;
+    logPluginStorageRestore("Restored", coldPluginResult);
+  }
+
+  // One-time move of pluginCustomStorage into kv (plugin-storage/*). Runs on
+  // every cold decode (boot, /api/read, /api/patch, import, snapshot restore)
+  // so a blob written by an older build or upstream is split on first load.
+  const pluginMigration = pluginStorage.migrateFromDb(dbObj, {
+    createSnapshot: () => createBackupAndRotate({ force: true }),
+    kvWinsOnRemigration: true,
+  });
+  if (pluginMigration.migrated) {
+    dbObj.pluginCustomStorage = {};
+    needsPersist = true;
+  }
+
+  let leakedPluginResult = null;
+  try {
+    leakedPluginResult = recoverLeakedPluginStorageKeys(dbObj);
+  } catch (e) {
+    console.error(
+      "[PluginStorage] Recovering upstream plugin storage keys from kv failed; they stay as they are",
+      e,
+    );
+  }
+  if (leakedPluginResult) {
+    needsPersist = true;
+    logPluginStorageRestore("Recovered", leakedPluginResult);
   }
 
   if (needsPersist) {
@@ -1321,6 +1762,8 @@ export async function decodeDatabaseWithPersistentChatIds(
   }
   if (migrationResult) {
     migrationResult.coldStorageFailed = coldRestoreResult.failed;
+    migrationResult.pluginStorageColdFailed =
+      (coldPluginResult?.failed || 0) + (leakedPluginResult?.failed || 0);
   }
   return dbObj;
 }
@@ -1346,6 +1789,8 @@ export async function listInlayFiles() {
 export function invalidateDbCache() {
   delete dbCache[DB_HEX_KEY];
   fullChatStore = null;
+  pendingActivations.clear();
+  unlistedChatPosts.clear();
   if (saveTimers[DB_HEX_KEY]) {
     clearTimeout(saveTimers[DB_HEX_KEY]);
     delete saveTimers[DB_HEX_KEY];
@@ -1378,6 +1823,12 @@ export function setDbCache(key: string, value: unknown) {
 
 export async function ensureDatabaseCache() {
   if (dbCache[DB_HEX_KEY]) return dbCache[DB_HEX_KEY];
+  // A chat body saved while the cache was cold (right after a restart or an
+  // import) is only in fullChatStore until the debounced persist, and the
+  // load below rebuilds the store from disk. Write it out first. The flush
+  // writes only chats the database lists; a body posted before its entry is
+  // carried across the rebuild (carryUnlistedChatPosts).
+  await flushPendingDb();
   const raw = kvGet(DB_BLOB_KEY);
   if (!raw) return null;
   return getStrippedData(Buffer.from(raw), DB_HEX_KEY);
@@ -1385,15 +1836,12 @@ export async function ensureDatabaseCache() {
 
 // Returns stripped data from the database
 export async function getStrippedData(value: Buffer, filePath: string) {
-  const dbObj = await decodeDatabaseWithPersistentChatIds(value, {
-    createBackup: true,
-  });
-  initChatStore(dbObj);
-  const stripped = normalizeJSON(
-    stripAssetManifests(stripChatsFromDb(dbObj), assetManifestStore, {
-      activate: "reconcile",
-    }).db,
+  const dbObj = await initChatStoreFromDisk(
+    await decodeDatabaseWithPersistentChatIds(value, {
+      createBackup: true,
+    }),
   );
+  const stripped = normalizeJSON(stripDatabaseForClient(dbObj));
   // Populate dbCache so patch endpoint uses the same data
   setDbCache(filePath, stripped);
 
@@ -1489,21 +1937,49 @@ export function getSnapshotLimits() {
   };
 }
 
+// Snapshot a restore is reading from. The restore flushes a pending save
+// first, and that flush can take a new snapshot and trim the oldest one —
+// which may be the very snapshot being restored.
+let restoringSnapshotKey: string | null = null;
+export function setRestoringSnapshotKey(key: string | null) {
+  restoringSnapshotKey = key;
+}
+
+// Only the exact `database/dbbackup-<digits>.bin` shape names a snapshot; the
+// digits double as the plugin-storage snapshot id.
+const DB_BACKUP_KEY_RE = /^database\/dbbackup-(\d+)\.bin$/;
+export function isSnapshotKey(key: string) {
+  return DB_BACKUP_KEY_RE.test(key);
+}
+export function snapshotPluginId(key: string) {
+  const m = DB_BACKUP_KEY_RE.exec(key);
+  if (!m) throw new Error(`not a snapshot key: ${key}`);
+  return m[1]!;
+}
+
+// Sizes the plugin halves of all snapshots in one pass and returns
+// key → { bytes, logicalBytes }; bytes is the marginal cost.
+export function snapshotPluginSizer() {
+  const sizeOf = pluginStorage.snapshotSizer();
+  return (key: string) => sizeOf(snapshotPluginId(key));
+}
+
 // Walk newest → oldest; keep within both limits, delete the rest. The most
 // recent snapshot is always kept (even if it alone exceeds the byte limit) so
 // we never end up with zero backups after a config change.
 export function trimSnapshotsToLimits() {
   const { maxCount, maxBytes } = getSnapshotLimits();
+  const pluginSize = snapshotPluginSizer();
   // Size each snapshot by its marginal disk cost (chunks not shared with the
   // live blob), not its logical size — chunked snapshots share chunks, so a
   // logical measure would over-trim ones that cost almost nothing on disk.
   const entries = kvList(DB_BACKUP_PREFIX)
-    .filter((key) => /^database\/dbbackup-\d+\.bin$/.test(key))
+    .filter(isSnapshotKey)
     .map((key) => {
       const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
       return {
         key,
-        size: snapshotFootprint(key) + pluginStorage.snapshotBytes(String(tsRaw)),
+        size: snapshotFootprint(key) + pluginSize(key).bytes,
         ts: Number.isFinite(tsRaw) ? tsRaw : 0,
       };
     })
@@ -1517,6 +1993,7 @@ export function trimSnapshotsToLimits() {
     const isFirst = i === 0;
     const fitsByCount = i < maxCount;
     const fitsByBytes = runningBytes + e.size <= maxBytes;
+    if (e.key === restoringSnapshotKey) continue;
     if (isFirst || (fitsByCount && fitsByBytes)) {
       runningBytes += e.size;
     } else {
@@ -1539,13 +2016,14 @@ export function trimSnapshotsToLimits() {
 //                  the snapshots would cost WITHOUT dedup. Drives the "saved by
 //                  deduplication" figure; never used for trimming.
 export function snapshotUsage() {
-  const keys = kvList(DB_BACKUP_PREFIX).filter((key) => /^database\/dbbackup-\d+\.bin$/.test(key));
+  const keys = kvList(DB_BACKUP_PREFIX).filter(isSnapshotKey);
+  const pluginSize = snapshotPluginSizer();
   let bytes = 0,
     logicalBytes = 0;
   for (const k of keys) {
-    const id = k.slice(DB_BACKUP_PREFIX.length, -4);
-    bytes += snapshotFootprint(k) + pluginStorage.snapshotBytes(id);
-    logicalBytes += (kvSize(k) || 0) + pluginStorage.snapshotLogicalBytes(id);
+    const plugin = pluginSize(k);
+    bytes += snapshotFootprint(k) + plugin.bytes;
+    logicalBytes += (kvSize(k) || 0) + plugin.logicalBytes;
   }
   return { count: keys.length, bytes, logicalBytes };
 }

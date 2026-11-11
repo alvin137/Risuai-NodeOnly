@@ -95,6 +95,9 @@ const RisuSaveType = {
   PLUGINS: 9,
   LOADOUTS: 10,
   PLUGIN_STORAGE: 11,
+  // Upstream SaveKV namespace block (`kv:<namespace>`, dae3f6509). PocketRisu
+  // has no SaveKV store; the block is reported and skipped.
+  KV: 12,
 };
 
 // Preset template for bot presets — must match client-side presetTemplate in database.svelte.ts
@@ -189,26 +192,6 @@ const presetTemplate = {
 };
 
 /**
- * Check compression streams availability and polyfill if needed
- */
-async function checkCompressionStreams() {
-  if (!globalThis.CompressionStream) {
-    const { makeCompressionStream } =
-      await import("compression-streams-polyfill/ponyfill");
-    globalThis.CompressionStream = makeCompressionStream(
-      TransformStream,
-    ) as typeof globalThis.CompressionStream;
-  }
-  if (!globalThis.DecompressionStream) {
-    const { makeDecompressionStream } =
-      await import("compression-streams-polyfill/ponyfill");
-    globalThis.DecompressionStream = makeDecompressionStream(
-      TransformStream,
-    ) as typeof globalThis.DecompressionStream;
-  }
-}
-
-/**
  * Check the header type of saved data
  * @param {Uint8Array} data - The data to check
  * @returns {string|false} - The header type
@@ -261,32 +244,49 @@ function checkHeader(data: Uint8Array) {
 }
 
 /**
+ * Gunzip a block. Synchronous, so a corrupt gzip block throws here and is
+ * caught by the caller — never an unobserved stream rejection that would end
+ * the server process.
+ */
+function gunzipBlock(data: Uint8Array) {
+  return new Uint8Array(Bun.gunzipSync(data as Uint8Array<ArrayBuffer>));
+}
+
+type DecodeOptions = {
+  resolveRemote?: ((name: string, type: number) => Promise<Uint8Array | Buffer | null>) | null;
+  onBlockError?: ((info: { name: string; type: number; error: unknown }) => void) | null;
+};
+
+/**
  * RisuSave decoder class for server-side decoding
  */
 class RisuSaveDecoder {
   blocks: any[] = [];
 
-  async decode(data: Uint8Array, options = {}) {
+  async decode(data: Uint8Array, options: DecodeOptions = {}) {
     // `resolveRemote(name)` is an optional async function that returns the
     // raw bytes (Uint8Array | Buffer | null) for a remote block file, e.g.
     // `kvGet('remotes/<name>.local.bin')`. When omitted, REMOTE blocks are
     // skipped (the historical behavior) — which loses any characters that
     // were saved as remote blocks by upstream RisuAI or by an earlier
-    // NodeOnly version.
-    const { resolveRemote = null } = options;
+    // NodeOnly version. It also gets the block type the REMOTE block names.
+    // `onBlockError({ name, type, error })` is told about every block that
+    // could not be read or applied and was skipped.
+    const { resolveRemote = null, onBlockError = null } = options;
     let offset = magicRisuSaveHeader.length;
     let db: Record<string, unknown> = {};
 
     while (offset < data.length) {
+      let type = -1;
+      let name = "";
       try {
-        const type = data[offset];
+        type = data[offset]!;
         const compression = data[offset + 1] === 1;
         offset += 2;
 
-        const nameLength = data[offset];
-        if (!nameLength) return;
+        const nameLength = data[offset]!;
         offset += 1;
-        const name = new TextDecoder().decode(
+        name = new TextDecoder().decode(
           data.subarray(offset, offset + nameLength),
         );
         offset += nameLength;
@@ -294,8 +294,7 @@ class RisuSaveDecoder {
         const newArrayBuf = new ArrayBuffer(4);
         const lengthSubUint8Buf = data.slice(offset, offset + 4);
         new Uint8Array(newArrayBuf).set(lengthSubUint8Buf);
-        const length = new Uint32Array(newArrayBuf)[0];
-        if (!length) return;
+        const length = new Uint32Array(newArrayBuf)[0]!;
 
         offset += 4;
 
@@ -303,13 +302,7 @@ class RisuSaveDecoder {
         offset += length;
 
         if (compression) {
-          await checkCompressionStreams();
-          const cs = new DecompressionStream("gzip");
-          const writer = cs.writable.getWriter();
-          writer.write(Buffer.from(blockData));
-          writer.close();
-          const buf = await new Response(cs.readable).arrayBuffer();
-          blockData = new Uint8Array(buf);
+          blockData = gunzipBlock(blockData);
         }
 
         this.blocks.push({
@@ -319,6 +312,7 @@ class RisuSaveDecoder {
           content: new TextDecoder().decode(blockData),
         });
       } catch (error) {
+        onBlockError?.({ name, type, error });
         continue;
       }
     }
@@ -364,6 +358,9 @@ class RisuSaveDecoder {
             break;
           }
           case RisuSaveType.PLUGIN_STORAGE: {
+            // Upstream writes this block empty when there is no
+            // plugin data (seen in a risuai.xyz account database).
+            if (this.blocks[key].content === "") break;
             db.pluginCustomStorage = JSON.parse(this.blocks[key].content);
             break;
           }
@@ -379,7 +376,7 @@ class RisuSaveDecoder {
             // that drops characters saved by upstream RisuAI.
             if (!resolveRemote) break;
             const remoteInfo = JSON.parse(this.blocks[key].content);
-            const resolved = await resolveRemote(remoteInfo.name);
+            const resolved = await resolveRemote(remoteInfo.name, remoteInfo.type);
             if (!resolved) {
               console.warn(
                 `[RisuSaveDecoder] Remote block ${remoteInfo.name} could not be resolved`,
@@ -396,6 +393,12 @@ class RisuSaveDecoder {
             });
             break;
           }
+          case RisuSaveType.KV: {
+            console.warn(
+              `[RisuSaveDecoder] Skipping upstream SaveKV block ${this.blocks[key].name}: not supported`,
+            );
+            break;
+          }
           default: {
             // Not implemented type, skip
           }
@@ -405,6 +408,7 @@ class RisuSaveDecoder {
           `[RisuSaveDecoder] Error processing block ${this.blocks[key].name}:`,
           error,
         );
+        onBlockError?.({ name: this.blocks[key].name, type: this.blocks[key].type, error });
         if (this.blocks[key].type === RisuSaveType.ROOT) {
           throw new Error(
             "Failed to decode root block, cannot proceed with decoding RisuSave data",
@@ -433,12 +437,15 @@ class RisuSaveDecoder {
  * Decode RisuSave data
  * @param {Uint8Array} data - The data to decode
  * @param {Object} [options] - Decode options
- * @param {(name: string) => Promise<Uint8Array|Buffer|null>} [options.resolveRemote] -
+ * @param {(name: string, type: number) => Promise<Uint8Array|Buffer|null>} [options.resolveRemote] -
  *   Resolver for REMOTE blocks. Only relevant for the "risusave" format; ignored
  *   for legacy/compressed/stream which never contain REMOTE blocks.
+ * @param {(info: { name: string, type: number, error: unknown }) => void} [options.onBlockError] -
+ *   Called for each "risusave" block that was skipped because it could not be
+ *   read or applied.
  * @returns {Promise<Object>} - The decoded database
  */
-export async function decodeRisuSave(data: Uint8Array, options = {}) {
+export async function decodeRisuSave(data: Uint8Array, options: DecodeOptions = {}) {
   // Decode through the internal implementation, then normalize botPreset ids
   // exactly once at the boundary so every header type (raw/compressed/stream/
   // risusave) and the catch-fallback paths all guarantee id-populated presets.
@@ -446,7 +453,7 @@ export async function decodeRisuSave(data: Uint8Array, options = {}) {
   return ensureBotPresetIds(result);
 }
 
-async function _decodeRisuSaveInternal(data: Uint8Array, options = {}) {
+async function _decodeRisuSaveInternal(data: Uint8Array, options: DecodeOptions = {}) {
   try {
     const header = checkHeader(data);
     switch (header) {
@@ -457,14 +464,8 @@ async function _decodeRisuSaveInternal(data: Uint8Array, options = {}) {
         data = data.slice(magicHeader.length);
         return unpackr.decode(data);
       case "stream": {
-        await checkCompressionStreams();
         data = data.slice(magicStreamCompressedHeader.length);
-        const cs = new DecompressionStream("gzip");
-        const writer = cs.writable.getWriter();
-        writer.write(data as Uint8Array<ArrayBuffer>);
-        writer.close();
-        const buf = await new Response(cs.readable).arrayBuffer();
-        return unpackr.decode(new Uint8Array(buf));
+        return unpackr.decode(gunzipBlock(data));
       }
       case "risusave": {
         const decoder = new RisuSaveDecoder();

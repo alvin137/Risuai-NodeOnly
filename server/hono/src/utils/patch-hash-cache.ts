@@ -62,6 +62,24 @@ export function createPatchHashCache(calculateHash: (value: unknown) => number) 
     hash(database: unknown) {
       return compose(database, getState(database));
     },
+    // Per-root-key hashes in the same form the client keeps in its
+    // hashBlocks, so a 409 can name the keys that diverged instead of only
+    // reporting that the whole document did. Fills any missing entries.
+    keyHashes(database: unknown) {
+      const out: Record<string, number> = {};
+      if (!isObjectRoot(database)) return out;
+      const state = getState(database);
+      if (state.valueHashes === null) return out;
+      for (const key in database) {
+        let valueHash = state.valueHashes.get(key);
+        if (valueHash === undefined && !state.valueHashes.has(key)) {
+          valueHash = calculateHash(database[key]);
+          state.valueHashes.set(key, valueHash);
+        }
+        out[key] = valueHash!;
+      }
+      return out;
+    },
     update(previousDatabase: unknown, nextDatabase: unknown, patch: unknown) {
       if (!isObjectRoot(nextDatabase)) return calculateHash(nextDatabase);
       const previousState = isObjectRoot(previousDatabase) ? getState(previousDatabase) : null;

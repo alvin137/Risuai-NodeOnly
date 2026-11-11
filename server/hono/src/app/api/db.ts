@@ -10,7 +10,6 @@ import {
   queueStorageOperation,
   flushPendingDb,
   invalidateDbCache,
-  initChatStore,
   computeBufferEtag,
   getDbetag,
   SNAPSHOT_LIMIT_COUNT_KEY,
@@ -28,6 +27,10 @@ import {
   decodeDatabaseWithPersistentChatIds,
   snapshotUsage,
   assetManifestStore,
+  ensureDatabaseCache,
+  initChatStoreFromDisk,
+  setRestoringSnapshotKey,
+  snapshotPluginSizer,
 } from "../../utils/asset.util";
 import {
   kvSize,
@@ -42,7 +45,7 @@ import {
   isDbBlobChunked,
   reclaimableChunkBytes,
   gcChunks,
-  kvListWithSizesAndUpdatedAt,
+  kvGetUpdatedAt,
 } from "../../utils/db";
 import { decodeRisuSave } from "../../utils/util";
 import fs from "node:fs/promises";
@@ -54,6 +57,18 @@ import {
 } from "./backup";
 import { checkActiveSession } from "../session";
 import { pluginStorage } from "../../utils/plugin-storage-store.js";
+import { buildUncleanableSet, extractAssetRefs, statsBasename } from "../../utils/asset-refs.js";
+import { characterOwnerId, moduleOwnerId, personaOwnerId } from "../../utils/asset-manifest-migration.js";
+import {
+  addArchivedCharacterRefs,
+  ARCHIVE_PREFIX,
+  archivedStubsOf,
+  hasArchivePayload,
+  isValidArchivedAt,
+  listOrphanArchiveRows,
+  purgeOrphanArchiveRows,
+  readArchiveMeta,
+} from "../../utils/archive.js";
 
 export const dbApp = new Hono();
 
@@ -70,122 +85,126 @@ const ASSET_PREFIXES = [
   "inlay_meta/",
   "inlay_info/",
   "coldstorage/",
+  "archive/",
+  "archive-meta/",
 ];
 
-function statsBasename(s: unknown): string {
-  if (!s) return "";
-  return String(s).replace(/\\/g, "/").split("/").pop() ?? "";
-}
-
-// Every stored asset reference reachable from the DB. Keep this aligned with
-// the settings-only backup planner in backup.ts.
-function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
-  const set = new Set();
-  const add = (v) => {
-    const bn = statsBasename(v);
-    if (bn) set.add(bn);
-  };
-  if (!dbObj) return set;
-  add(dbObj.customBackground);
-  add(dbObj.userIcon);
-  add(dbObj.messageSound);
-  add(dbObj.translateSound);
-  if (Array.isArray(dbObj.customSounds))
-    for (const sound of dbObj.customSounds) add(sound?.path);
-  add(dbObj.NAIImgConfig?.character_image);
-  add(dbObj.NAIImgConfig?.image);
-  add(dbObj.wavespeedImage?.reference_image);
-  if (Array.isArray(dbObj.characters)) {
-    for (const cha of dbObj.characters) {
-      if (!cha) continue;
-      add(cha.image);
-      if (Array.isArray(cha.emotionImages))
-        for (const em of cha.emotionImages) add(em?.[1]);
-      if (Array.isArray(cha.additionalAssets))
-        for (const em of cha.additionalAssets) add(em?.[1]);
-      if (cha.vits?.files)
-        for (const k of Object.keys(cha.vits.files)) add(cha.vits.files[k]);
-      if (Array.isArray(cha.ccAssets))
-        for (const a of cha.ccAssets) add(a?.uri);
-      add(cha.gptSoVitsConfig?.ref_audio_data?.assetId);
-    }
-  }
-  if (Array.isArray(dbObj.modules)) {
-    for (const m of dbObj.modules) {
-      if (includeModuleAssets && Array.isArray(m?.assets))
-        for (const a of m.assets) add(a?.[1]);
-      add(m?.icon);
-    }
-  }
-  if (Array.isArray(dbObj.personas)) {
-    for (const p of dbObj.personas) {
-      add(p?.icon);
-      add(p?.image);
-      const embedded = p?.embeddedModule;
-      if (includeModuleAssets && Array.isArray(embedded?.assets)) {
-        for (const a of embedded.assets) add(a?.[1]);
-      }
-      add(embedded?.icon);
-    }
-  }
-  if (Array.isArray(dbObj.characterOrder)) {
-    for (const item of dbObj.characterOrder) {
-      if (item && typeof item === "object" && "imgFile" in item)
-        add(item.imgFile);
-    }
-  }
-  if (dbObj.pluginCustomStorage && typeof dbObj.pluginCustomStorage === "object") {
-    for (const value of Object.values(dbObj.pluginCustomStorage)) for (const ref of extractAssetRefs(value)) add(ref);
-  }
-  return set;
-}
-
-function extractAssetRefs(value: unknown) {
-  let text = "";
-  try { text = typeof value === "string" ? value : JSON.stringify(value) || ""; } catch { return []; }
-  return Array.from(text.matchAll(/assets[/\\][\w-]+\.\w+/g), (match) => match[0]);
-}
-
-function addExternalAssetRefs(target: Set<string>) {
+function collectPluginStorageAssetRefs(target: Set<string>) {
   for (const key of [...kvList("cache/plugin-storage/"), ...kvList(pluginStorage.PREFIX)]) {
     const raw = kvGet(key); if (!raw) continue;
     for (const ref of extractAssetRefs(Buffer.from(raw).toString("utf8"))) target.add(statsBasename(ref));
   }
-  for (const descriptor of assetManifestStore.listLiveDescriptors()) {
-    const verified: any = assetManifestStore.verifyManifest(descriptor.id);
-    if (!verified.ok) throw new Error(`Asset manifest verification failed: ${descriptor.id}`);
-    for (const item of assetManifestStore.loadItems(descriptor.id) || []) target.add(statsBasename(item?.[1]));
+}
+
+// The persisted blob is currently hydrated for upstream compatibility, but
+// manifests are authoritative for the lazy client view. Union the manifests of
+// the owners `dbObj` still has, so a partial/stripped object (the warm dbCache
+// always is) can never make referenced assets look orphaned. Live rows are
+// never deleted when an owner goes away, so unioning every live row kept a
+// deleted module's or character's assets referenced forever; an owner whose
+// array is empty references nothing either. Per owner both the descriptor it
+// carries and its current live pointer count (a stale descriptor must not
+// under-count). Deactivated characters are covered by addArchivedCharacterRefs.
+// Throws when a manifest fails to verify — callers must then refuse to purge /
+// report the count as unavailable.
+function addLiveManifestRefs(target: Set<string>, dbObj: any) {
+  const manifestIds = new Set<string>();
+  const addOwner = (kind: string, ownerId: string, descriptor: any, inlineItems: unknown) => {
+    const hasDescriptor = !!descriptor && typeof descriptor.id === "string";
+    if (!hasDescriptor && !(Array.isArray(inlineItems) && inlineItems.length > 0)) return;
+    if (hasDescriptor) manifestIds.add(descriptor.id);
+    const live: any = assetManifestStore.getLiveDescriptor(kind, ownerId);
+    if (live) manifestIds.add(live.id);
+  };
+  (Array.isArray(dbObj?.modules) ? dbObj.modules : []).forEach((module: any, index: number) => {
+    if (!module) return;
+    addOwner("module", module.assetManifest?.ownerId || moduleOwnerId(module, index), module.assetManifest, module.assets);
+  });
+  (Array.isArray(dbObj?.characters) ? dbObj.characters : []).forEach((character: any, index: number) => {
+    if (!character) return;
+    addOwner("character", character.additionalAssetManifest?.ownerId || characterOwnerId(character, index),
+      character.additionalAssetManifest, character.additionalAssets);
+  });
+  (Array.isArray(dbObj?.personas) ? dbObj.personas : []).forEach((persona: any, index: number) => {
+    const embedded = persona?.embeddedModule;
+    if (!embedded) return;
+    addOwner("persona-module", embedded.assetManifest?.ownerId || personaOwnerId(persona, index),
+      embedded.assetManifest, embedded.assets);
+  });
+  for (const id of manifestIds) {
+    const verified: any = assetManifestStore.verifyManifest(id);
+    if (!verified.ok) throw new Error(`Asset manifest verification failed: ${id} (${verified.error})`);
+    for (const item of assetManifestStore.loadItems(id) || []) {
+      const basename = statsBasename(item?.[1]);
+      if (basename) target.add(basename);
+    }
   }
 }
 
+// Every reference source besides the database walk, for the dashboard counts.
+// Throws like its parts; callers report the count as unavailable.
+function addExternalAssetRefs(target: Set<string>, dbObj: any) {
+  addLiveManifestRefs(target, dbObj);
+  addArchivedCharacterRefs(target, dbObj);
+  collectPluginStorageAssetRefs(target);
+}
+
+// A new install keeps the client's boot placeholder `{}` on disk until the
+// first change is saved, so the database has no character list yet. That is
+// not a bad decode, but it is only safe to treat as "nothing to do" while no
+// row the sweep could delete exists: with any present, a missing character
+// list still means we cannot tell what is referenced, so the sweep refuses.
+function isNewSaveWithNothingToSweep(dbObj: any, { includeAssets, includeRemotes, assets }: { includeAssets: boolean; includeRemotes: boolean; assets: unknown[] }) {
+  if (!dbObj || typeof dbObj !== "object" || Array.isArray(dbObj) || "characters" in dbObj) return false;
+  if (includeAssets && assets.length > 0) return false;
+  if (includeRemotes && kvList("remotes/").length > 0) return false;
+  return true;
+}
+
+const EMPTY_ASSET_SWEEP = Object.freeze({ ok: true, deleted: 0, assetsDeleted: 0, remotesDeleted: 0, bytes: 0, scanned: 0 });
+
 const AUTO_SWEEP_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemotes = false }: { includeAssets: boolean; assetGraceMs?: number; includeRemotes?: boolean }) {
-  await flushPendingDb();
-  const raw = kvGet(DB_BLOB_KEY); if (!raw) return { error: "No database blob" };
-  const database: any = await decodeRisuSave(raw);
-  if (!database || !Array.isArray(database.characters)) return { error: "Database decode failed" };
-  const referenced = buildUncleanableSet(database);
-  const assets = includeAssets ? kvListWithSizesAndUpdatedAt("assets/") : [];
-  try {
-    for (const descriptor of assetManifestStore.listLiveDescriptors()) {
-      const verified: any = assetManifestStore.verifyManifest(descriptor.id);
-      if (!verified.ok) throw new Error(`Asset manifest verification failed: ${descriptor.id}`);
-      for (const item of assetManifestStore.loadItems(descriptor.id) || []) referenced.add(statsBasename(item?.[1]));
-    }
-  } catch (error) { return { error: `Manifest reference scan failed — refusing to purge: ${(error as Error).message}` }; }
-  // Check the DB walk before plugin KV references are added: plugin data must
-  // not mask a malformed/empty decoded database and make a full purge appear safe.
-  if (referenced.size === 0 && assets.length > 0) return { error: "Reference scan produced no references — refusing to purge" };
-  for (const key of [...kvList("cache/plugin-storage/"), ...kvList(pluginStorage.PREFIX)]) {
-    const raw = kvGet(key); if (!raw) continue;
-    for (const ref of extractAssetRefs(Buffer.from(raw).toString("utf8"))) referenced.add(statsBasename(ref));
+  let database: any;
+  // updated_at is stored after the value BLOB, so reading it walks the whole
+  // value's overflow pages — for every asset that took minutes on a large
+  // library (#102). Only unreferenced candidates need it; it is read below.
+  const assets = includeAssets ? kvListWithSizes("assets/") : [];
+  const referenced = new Set<string>();
+  if (includeAssets) {
+    await flushPendingDb();
+    const raw = kvGet(DB_BLOB_KEY); if (!raw) return { error: "No database blob" };
+    database = await decodeRisuSave(raw);
+    if (isNewSaveWithNothingToSweep(database, { includeAssets, includeRemotes, assets })) return { ...EMPTY_ASSET_SWEEP };
+    if (!database || !Array.isArray(database.characters)) return { error: "Database decode failed" };
+    for (const bn of buildUncleanableSet(database)) referenced.add(bn);
+    try { addLiveManifestRefs(referenced, database); }
+    catch (error) { return { error: `Manifest reference scan failed — refusing to purge: ${(error as Error).message}` }; }
+    try { addArchivedCharacterRefs(referenced, database); }
+    catch (error) { return { error: `Deactivated-character reference scan failed — refusing to purge: ${(error as Error).message}` }; }
+    // Check the DB walk before plugin KV references are added: plugin data must
+    // not mask a malformed/empty decoded database and make a full purge appear safe.
+    if (referenced.size === 0 && assets.length > 0) return { error: "Reference scan produced no references — refusing to purge" };
+    collectPluginStorageAssetRefs(referenced);
+  } else {
+    // Remote-only sweep (the boot auto-sweep with asset cleanup off): it
+    // needs only the live and deactivated chaIds. The stripped dbCache
+    // holds both and is at least as fresh as disk, so skip the flush,
+    // the full blob decode and every asset reference scan — on a large
+    // save those ran inside the storage queue and held up saves at boot.
+    database = await ensureDatabaseCache();
+    if (!database) return { error: "No database blob" };
+    if (isNewSaveWithNothingToSweep(database, { includeAssets, includeRemotes, assets })) return { ...EMPTY_ASSET_SWEEP };
+    if (!Array.isArray(database.characters)) return { error: "Database decode failed" };
   }
   const now = Date.now();
-  const assetVictims = assets.filter((entry) => !referenced.has(statsBasename(entry.key)) && !(assetGraceMs > 0 && now - Number(entry.updated_at || 0) <= assetGraceMs));
+  const assetVictims = assets.filter((entry) => !referenced.has(statsBasename(entry.key)) && !(assetGraceMs > 0 && now - Number(kvGetUpdatedAt(entry.key) || 0) <= assetGraceMs));
   const remoteVictims: typeof assets = [], metadataToCreate: string[] = []; let remotesScanned = 0;
   if (includeRemotes) {
     const characterIds = new Set(database.characters.map((value: any) => value?.chaId).filter(Boolean));
-    const rows = kvListWithSizesAndUpdatedAt("remotes/"); const byKey = new Map(rows.map((entry) => [entry.key, entry]));
+    // A deactivated character still owns its remote cache.
+    for (const stub of archivedStubsOf(database)) characterIds.add(stub.chaId);
+    const rows = kvListWithSizes("remotes/"); const byKey = new Map(rows.map((entry) => [entry.key, entry]));
     for (const entry of rows) {
       if (entry.key.endsWith(".meta")) continue; remotesScanned++;
       const basename = statsBasename(entry.key); if (!basename.endsWith(".local.bin")) continue;
@@ -194,7 +213,7 @@ async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemot
       if (!metadata) { metadataToCreate.push(metadataKey); continue; }
       let lastUsed = 0;
       try { lastUsed = Number(JSON.parse(Buffer.from(kvGet(metadataKey)!).toString("utf8"))?.lastUsed) || 0; } catch {}
-      if (now - Math.max(Number(entry.updated_at || 0), lastUsed) > AUTO_SWEEP_GRACE_MS) remoteVictims.push(entry, metadata);
+      if (now - Math.max(Number(kvGetUpdatedAt(entry.key) || 0), lastUsed) > AUTO_SWEEP_GRACE_MS) remoteVictims.push(entry, metadata);
     }
     for (const entry of rows) if (entry.key.endsWith(".meta") && !byKey.has(entry.key.slice(0, -5))) remoteVictims.push(entry);
   }
@@ -341,9 +360,9 @@ dbApp.get("/stats", async (c, next) => {
     let backupTotal = 0;
     let backupOldest = null,
       backupNewest = null;
+    const pluginSize = snapshotPluginSizer();
     for (const k of backupKeys) {
-      const snapshotId = k.slice(DB_BACKUP_PREFIX.length, -4);
-      const sz = (kvSize(k) || 0) + pluginStorage.snapshotBytes(snapshotId);
+      const sz = (kvSize(k) || 0) + pluginSize(k).bytes;
       backupTotal += sz;
       const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
       if (Number.isFinite(tsRaw)) {
@@ -357,6 +376,14 @@ dbApp.get("/stats", async (c, next) => {
       count: backupKeys.length,
     };
     for (const p of ASSET_PREFIXES) {
+      if (p === ARCHIVE_PREFIX) {
+        // Chunk-routed rows hold only a marker in kv; report logical size.
+        const keys = kvList(p);
+        let total = 0;
+        for (const k of keys) total += kvSize(k) || 0;
+        (prefixes as Record<string, unknown>)[p] = { totalSize: total, count: keys.length };
+        continue;
+      }
       const items = kvListWithSizes(p);
       let total = 0;
       for (const it of items) total += it.size;
@@ -387,24 +414,31 @@ dbApp.get("/stats", async (c, next) => {
     }
 
     // Quick estimates from in-memory cache only — never decode the BLOB just for stats.
-    let trashed = { count: 0, expiredCount: 0, available: false };
+    let trashed = { count: 0, available: false };
     let orphan = { count: 0, totalSize: 0, available: false };
-    const stripped = dbCache[DB_HEX_KEY];
+    let archiveOrphan = { count: 0, totalSize: 0, available: false };
+    const stripped: any = dbCache[DB_HEX_KEY];
+    if (stripped && Array.isArray(stripped.characters)) {
+      try {
+        const rows = listOrphanArchiveRows(stripped);
+        archiveOrphan = { count: rows.payloads.length, totalSize: rows.bytes, available: true };
+      } catch (error) {
+        console.warn(`[Stats] archive orphan scan skipped: ${(error as Error)?.message || error}`);
+      }
+    }
     if (stripped?.characters) {
-      const now = Date.now();
-      const GRACE = 1000 * 60 * 60 * 24 * 3;
       for (const c of stripped.characters) {
-        if (c?.trashTime) {
-          trashed.count++;
-          if (c.trashTime + GRACE < now) trashed.expiredCount++;
-        }
+        if (c?.trashTime) trashed.count++;
+      }
+      for (const stub of archivedStubsOf(stripped)) {
+        if (isValidArchivedAt(stub.trashedAt)) trashed.count++;
       }
       trashed.available = true;
     }
     if (stripped && Array.isArray(stripped.characters)) {
       const uncleanable = buildUncleanableSet(stripped);
       try {
-        addExternalAssetRefs(uncleanable);
+        addExternalAssetRefs(uncleanable, stripped);
         for (const it of kvListWithSizes("assets/")) {
           if (!uncleanable.has(statsBasename(it.key))) {
             orphan.count++;
@@ -457,6 +491,7 @@ dbApp.get("/stats", async (c, next) => {
       },
       trashed,
       orphan,
+      archiveOrphan,
       etag: getDbetag(),
     });
   } catch (err) {
@@ -554,21 +589,62 @@ dbApp.get("/stats/characters", async (c, next) => {
       });
     }
 
-    const uncleanable = buildUncleanableSet(dbObj);
-    addExternalAssetRefs(uncleanable);
-    let orphanCount = 0,
-      orphanTotal = 0;
-    for (const it of kvListWithSizes("assets/")) {
-      if (!uncleanable.has(statsBasename(it.key))) {
-        orphanCount++;
-        orphanTotal += it.size;
+    // Deactivated characters are not in dbObj.characters; list them from
+    // their stubs so the dashboard shows where the bytes went and can
+    // offer to re-activate. Sizes come from the archive-meta index.
+    for (const stub of archivedStubsOf(dbObj)) {
+      let meta = null;
+      try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
+      const refs = meta ? meta.assetRefs : [stub.image];
+      let imgBytes = remoteSize.get(stub.chaId) || 0;
+      for (const ref of refs) {
+        const bn = statsBasename(ref);
+        if (!bn || claimed.has(bn)) continue;
+        const sz = assetSize.get(bn);
+        if (sz != null) {
+          imgBytes += sz;
+          claimed.add(bn);
+        }
       }
+      const cardBytes = meta?.cardBytes ?? 0;
+      const chatBytes = meta?.chatBytes ?? 0;
+      characters.push({
+        chaId: stub.chaId,
+        name: stub.name || "",
+        image: stub.image || "",
+        trashed: isValidArchivedAt(stub.trashedAt),
+        archived: true,
+        archiveMissing: !meta || !hasArchivePayload(stub.chaId, stub.archivedAt),
+        cardBytes,
+        imgBytes,
+        chatBytes,
+        totalBytes: cardBytes + imgBytes + chatBytes,
+      });
+    }
+
+    // Same fail-closed rule as /api/db/stats: an unreadable reference
+    // source must not make the whole library look orphaned.
+    let orphan = { count: 0, totalSize: 0, available: false };
+    try {
+      const uncleanable = buildUncleanableSet(dbObj);
+      addExternalAssetRefs(uncleanable, dbObj);
+      let orphanCount = 0,
+        orphanTotal = 0;
+      for (const it of kvListWithSizes("assets/")) {
+        if (!uncleanable.has(statsBasename(it.key))) {
+          orphanCount++;
+          orphanTotal += it.size;
+        }
+      }
+      orphan = { count: orphanCount, totalSize: orphanTotal, available: true };
+    } catch (error) {
+      console.warn(`[Stats] per-character orphan scan skipped: ${(error as Error)?.message || error}`);
     }
 
     characters.sort((a, b) => b.totalBytes - a.totalBytes);
     return c.json({
       characters,
-      orphan: { count: orphanCount, totalSize: orphanTotal },
+      orphan,
       chatBytesNote: "JSON.stringify estimate; on-disk msgpack ~0.6×",
       etag: getDbetag(),
     });
@@ -650,6 +726,23 @@ dbApp.post("/assets/auto-sweep", async (c) => {
     includeRemotes: true,
   }));
   return "error" in result ? c.json(result, 400) : c.json(result);
+});
+
+// Explicit reclaim of archive rows the live database no longer references.
+// Refuses when the database cannot be loaded — without it every row would
+// look orphaned.
+dbApp.post("/archive/purge-orphans", async (c) => {
+  if (!checkActiveSession(c)) return c.json({ error: "Session deactivated" }, 423);
+  const result = await queueStorageOperation(async () => {
+    await flushPendingDb();
+    const db: any = await ensureDatabaseCache();
+    if (!db) return { error: "Database unavailable — refusing to purge" };
+    if (!Array.isArray(db.characters)) return { error: "Database decode failed — refusing to purge" };
+    return { ok: true, ...purgeOrphanArchiveRows(db) };
+  });
+  if (result.error) return c.json(result, 400);
+  console.info(`[Archive] purged ${result.deleted} orphan row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+  return c.json(result);
 });
 
 dbApp.post("/optimize", async (c, next) => {
@@ -793,6 +886,7 @@ dbApp.put("/snapshots/limits", async (c, next) => {
 
 dbApp.get("/snapshots", async (c, next) => {
   try {
+    const pluginSize = snapshotPluginSizer();
     const out = kvList(DB_BACKUP_PREFIX)
       .filter((key) => DB_BACKUP_KEY_RE.test(key))
       .map((key) => {
@@ -804,8 +898,7 @@ dbApp.get("/snapshots", async (c, next) => {
         // (kvSize reassembles via the manifest; the marker's 13 bytes are not
         // what a user wants to see for a full backup.) Trimming still sizes by
         // snapshotFootprint in db.cjs, so this display change can't over-trim.
-        const snapshotId = key.slice(DB_BACKUP_PREFIX.length, -4);
-        return { key, size: (kvSize(key) || 0) + pluginStorage.snapshotLogicalBytes(snapshotId), timestamp: ts };
+        return { key, size: (kvSize(key) || 0) + pluginSize(key).logicalBytes, timestamp: ts };
       })
       .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
     return c.json({ snapshots: out });
@@ -854,16 +947,32 @@ dbApp.post("/snapshots/restore", async (c, next) => {
     if (!blob) {
       return c.json({ error: "Snapshot not found" }, 404);
     }
+    let snapshotMissing = false;
     await queueStorageOperation(async () => {
-      // Drain any pending debounced persist first — same pattern as
-      // /api/db/optimize. Without this, an in-flight save could land
-      // after kvCopyValue and overwrite the restored snapshot.
-      await flushPendingDb();
+      setRestoringSnapshotKey(key);
+      try {
+        // Drain any pending debounced persist first — same pattern as
+        // /api/db/optimize. Without this, an in-flight save could land
+        // after kvCopyValue and overwrite the restored snapshot.
+        await flushPendingDb();
+      } finally {
+        setRestoringSnapshotKey(null);
+      }
+      // A delete may have run while this waited in the queue. Copying a
+      // missing snapshot is a silent no-op that would still wipe the
+      // live plugin storage below, so stop here instead.
+      if (kvSize(key) === null) {
+        snapshotMissing = true;
+        return;
+      }
       const snapshotId = match[1]!;
       sqliteDb.transaction(() => {
         kvCopyValue(key, DB_BLOB_KEY);
         pluginStorage.restoreFrom(snapshotId);
       })();
+      // The flush above may have left one snapshot over the limits
+      // while the restored one was protected.
+      trimSnapshotsToLimits();
       invalidateDbCache();
       // Snapshot may pre-date the remote-block migration. Clear the marker
       // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
@@ -880,7 +989,7 @@ dbApp.post("/snapshots/restore", async (c, next) => {
           const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
             createBackup: false,
           });
-          initChatStore(dbObj);
+          await initChatStoreFromDisk(dbObj);
           // Migration may have rewritten database.bin — etag must
           // reflect the post-migration bytes the next /api/read sends.
           const finalRaw = kvGet(DB_BLOB_KEY);
@@ -893,6 +1002,9 @@ dbApp.post("/snapshots/restore", async (c, next) => {
         );
       }
     });
+    if (snapshotMissing) {
+      return c.json({ error: "Snapshot not found" }, 404);
+    }
     return c.json({ ok: true });
   } catch (err) {
     next(err);

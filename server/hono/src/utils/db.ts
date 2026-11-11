@@ -100,8 +100,15 @@ const stmtKvSet    = db.query<unknown, [string, Uint8Array, number]>(`INSERT OR 
 const stmtKvList   = db.query<{key: string}, []>(`SELECT key FROM kv`);
 const stmtKvPrefix = db.query<{key: string}, [string]>(`SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'`);
 const stmtKvPrefixSizes = db.query<{key: string, size: number}, [string]>(`SELECT key, LENGTH(value) as size FROM kv WHERE key LIKE ? ESCAPE '\\'`);
-const stmtKvPrefixSizesUpdatedAt = db.query<{key: string, size: number, updated_at: number}, [string]>(`SELECT key, LENGTH(value) as size, updated_at FROM kv WHERE key LIKE ? ESCAPE '\\'`);
 const stmtKvDelPrefix = db.query<unknown, [string]>(`DELETE FROM kv WHERE key LIKE ? ESCAPE '\\'`);
+// Prefix lookups as a key range. LIKE is case-insensitive while the PRIMARY KEY
+// index is BINARY, so SQLite never used the index for the LIKE forms above and
+// every prefix lookup scanned the whole table — tens of seconds on a large save
+// on slow storage (#102). Keys are written with exact case, so the range is
+// also the intended match.
+const stmtKvRange = db.query<{key: string}, [string, string]>(`SELECT key FROM kv WHERE key >= ? AND key < ?`);
+const stmtKvRangeSizes = db.query<{key: string, size: number}, [string, string]>(`SELECT key, LENGTH(value) as size FROM kv WHERE key >= ? AND key < ?`);
+const stmtKvDelRange = db.query<unknown, [string, string]>(`DELETE FROM kv WHERE key >= ? AND key < ?`);
 //const stmtKvSize      = db.query<{size: number}, [string]>(`SELECT LENGTH(value) as size FROM kv WHERE key = ?`);
 const stmtKvUpdatedAt = db.query<{updated_at: number}, [string]>(`SELECT updated_at FROM kv WHERE key = ?`);
 // const stmtKvCopy = db.query<unknown, [string, number, string]>(
@@ -113,9 +120,15 @@ function kvGet(key: string) {
     return chunkStore.getValue(key);
 }
 
+// Deactivated-character payloads (character archive) hold a whole character
+// with its chats inline, so they share the DB blob's size profile and must
+// never hit the single-BLOB ceiling either.
+const ARCHIVE_CHUNKED_PREFIX = 'archive/';
+
 function kvSet(key: string, value: any) {
-    // Only the DB blob is chunked; all other keys keep the exact prior path.
-    if (key === DB_BLOB_KEY) {
+    // The DB blob and archive payloads are chunked; all other keys keep the
+    // exact prior path.
+    if (key === DB_BLOB_KEY || key.startsWith(ARCHIVE_CHUNKED_PREFIX)) {
         chunkStore.putValue(key, value);
     } else {
         stmtKvSet.run(key, value, Date.now());
@@ -146,28 +159,39 @@ function kvCopyValue(srcKey: string, dstKey: string) {
     chunkStore.snapshotValue(srcKey, dstKey)
 }
 
+// [prefix, upper) covering exactly the keys that start with `prefix`: the upper
+// bound bumps the last character. Only for a printable-ASCII last character,
+// where bumping it cannot cross a UTF-8 encoding boundary; other prefixes keep
+// the LIKE path. Every prefix the server uses ends in ASCII.
+function prefixRange(prefix: string): [string, string] | null {
+    const last = prefix.charCodeAt(prefix.length - 1);
+    if (!(last >= 0x20 && last <= 0x7e)) return null;
+    return [prefix, prefix.slice(0, -1) + String.fromCharCode(last + 1)];
+}
+
+function likePrefix(prefix: string) {
+    return `${prefix.replace(/[\\%_]/g, '\\$&')}%`;
+}
+
 function kvDelPrefix(prefix: string) {
-    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
-    stmtKvDelPrefix.run(`${escaped}%`);
+    const range = prefixRange(prefix);
+    if (range) stmtKvDelRange.run(...range);
+    else stmtKvDelPrefix.run(likePrefix(prefix));
 }
 
 function kvList(prefix?: string) {
-    const safePrefix = prefix || undefined;
-    if (safePrefix) {
-        const escaped = safePrefix.replace(/[\\%_]/g, '\\$&');
-        return stmtKvPrefix.all(`${escaped}%`).map(r => r.key);
+    if (prefix) {
+        const range = prefixRange(prefix);
+        const rows = range ? stmtKvRange.all(...range) : stmtKvPrefix.all(likePrefix(prefix));
+        return rows.map(r => r.key);
     }
     return stmtKvList.all().map(r => r.key);
 }
 
 function kvListWithSizes(prefix: string) {
-    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
-    return stmtKvPrefixSizes.all(`${escaped}%`).map(r => ({ key: r.key, size: r.size }));
-}
-
-function kvListWithSizesAndUpdatedAt(prefix: string) {
-    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
-    return stmtKvPrefixSizesUpdatedAt.all(`${escaped}%`).map(r => ({ key: r.key, size: r.size, updated_at: r.updated_at }));
+    const range = prefixRange(prefix);
+    const rows = range ? stmtKvRangeSizes.all(...range) : stmtKvPrefixSizes.all(likePrefix(prefix));
+    return rows.map(r => ({ key: r.key, size: r.size }));
 }
 
 function checkpointWal(mode = 'TRUNCATE') {
@@ -212,7 +236,7 @@ function clearEntities() {
 export {
     db,
     // KV
-    kvGet, kvSet, kvDel, kvList, kvDelPrefix, kvListWithSizes, kvListWithSizesAndUpdatedAt, kvSize, kvGetUpdatedAt, kvCopyValue,
+    kvGet, kvSet, kvDel, kvList, kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue,
     clearEntities,
     checkpointWal,
     gcChunks,
