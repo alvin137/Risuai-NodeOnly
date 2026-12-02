@@ -23,6 +23,7 @@ import {
 } from "../../utils/asset.util";
 import { pluginStorage } from "../../utils/plugin-storage-store.js";
 import { checkActiveSession } from "../session";
+import { watchUploadStall } from "../../utils/upload-stall.js";
 import { DB_BLOB_KEY } from "./db";
 
 export const migrateApp = new Hono();
@@ -211,7 +212,7 @@ migrateApp.post("/save-folder/execute", async (c, next) => {
 });
 
 migrateApp.post("/save-folder/upload", async (c, next) => {
-  if (!checkActiveSession(c))
+  if (!checkActiveSession(c, { replacesData: true }))
     return c.json({ error: "Session deactivated" }, 423);
   if (importInProgress) {
     return c.json({ error: "Another import is already in progress" }, 409);
@@ -222,7 +223,8 @@ migrateApp.post("/save-folder/upload", async (c, next) => {
     const body = c.req.raw.body;
     if (!body) return c.json({ error: "No body" }, 400);
 
-    const reader = body.getReader();
+    // Cut off when the client stops sending (upload-stall.ts).
+    const reader = watchUploadStall(body).getReader();
     const chunks: Uint8Array[] = [];
     let totalSize = 0;
     while (true) {

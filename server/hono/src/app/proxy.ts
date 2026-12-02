@@ -658,7 +658,16 @@ const reverseProxyFunc = async (c: Context, next: Next) => {
     head.delete("content-security-policy");
     head.delete("content-security-policy-report-only");
     head.delete("clear-site-data");
-    head.delete("Cache-Control");
+    // Targets picked by the risu-url header all share the /proxy(2) URL, so
+    // no cache (browser or CDN) may store a relay response for reuse, and
+    // upstream cache headers (Expires, CDN-only ones) must not override that.
+    head.set("Cache-Control", "private, no-store");
+    head.delete("Expires");
+    head.delete("CDN-Cache-Control");
+    head.delete("Cloudflare-CDN-Cache-Control");
+    head.delete("Surrogate-Control");
+    head.delete("Edge-Control");
+    head.delete("X-Accel-Expires");
     head.delete("Content-Encoding");
     // Node's fetch already decompressed the body, so the upstream
     // (compressed) Content-Length no longer matches and would truncate the
@@ -731,7 +740,16 @@ const reverseProxyFunc_get = async (c: Context, next: Next) => {
     head.delete("content-security-policy");
     head.delete("content-security-policy-report-only");
     head.delete("clear-site-data");
-    head.delete("Cache-Control");
+    // Targets picked by the risu-url header all share the /proxy(2) URL, so
+    // no cache (browser or CDN) may store a relay response for reuse, and
+    // upstream cache headers (Expires, CDN-only ones) must not override that.
+    head.set("Cache-Control", "private, no-store");
+    head.delete("Expires");
+    head.delete("CDN-Cache-Control");
+    head.delete("Cloudflare-CDN-Cache-Control");
+    head.delete("Surrogate-Control");
+    head.delete("Edge-Control");
+    head.delete("X-Accel-Expires");
     head.delete("Content-Encoding");
     // Node's fetch already decompressed the body, so the upstream
     // (compressed) Content-Length no longer matches and would truncate the
@@ -832,19 +850,18 @@ async function hubProxyFunc(c: Context) {
   ];
 
   try {
-    let externalURL = "";
-
-    const pathHeader = c.req.header("x-risu-node-path");
-    if (pathHeader) {
-      const decodedPath = decodeURIComponent(pathHeader);
-      externalURL = decodedPath;
-    } else {
-      const url = new URL(c.req.url);
-      const pathAndQuery = (url.pathname + url.search).replace(
-        /^\/hub-proxy/,
-        "",
-      );
-      externalURL = hubURL + pathAndQuery;
+    // Requests stay on the hub origin: the path comes from this route only
+    // (no client-chosen target URL), and a path that would resolve elsewhere
+    // is refused.
+    const hubOrigin = new URL(hubURL).origin;
+    const url = new URL(c.req.url);
+    const pathAndQuery = (url.pathname + url.search).replace(
+      /^\/hub-proxy/,
+      "",
+    );
+    const externalURL = new URL(hubURL + pathAndQuery);
+    if (externalURL.origin !== hubOrigin) {
+      return c.json({ error: "Invalid hub path" }, 400);
     }
 
     const headersToSend = { ...c.req.header() };
@@ -852,8 +869,11 @@ async function hubProxyFunc(c: Context) {
     delete headersToSend.connection;
     delete headersToSend["content-length"];
     delete headersToSend["x-risu-node-path"];
+    // PocketRisu's own credentials never go to the hub. The Server-Auth
+    // branch below reads risu-auth from the request itself.
+    delete headersToSend["risu-auth"];
+    delete headersToSend.cookie;
 
-    const hubOrigin = new URL(hubURL).origin;
     headersToSend.origin = hubOrigin;
 
     //if Authorization header is "Server-Auth, set the token to be Server-Auth
@@ -899,9 +919,12 @@ async function hubProxyFunc(c: Context) {
       response.status < 400 &&
       response.headers.get("location")
     ) {
-      const redirectUrl = response.headers.get("location");
+      const redirectUrl = new URL(response.headers.get("location")!, externalURL);
+      if (redirectUrl.origin !== hubOrigin) {
+        c.header("location", undefined);
+        return c.json({ error: "Hub redirected to a different origin" }, 502);
+      }
       const newHeaders = { ...headersToSend };
-      if (!redirectUrl) throw new Error("Redirect location header missing");
       const redirectResponse = await fetch(redirectUrl, {
         method: c.req.method,
         headers: newHeaders,

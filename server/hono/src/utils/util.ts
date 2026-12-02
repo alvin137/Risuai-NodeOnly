@@ -49,7 +49,7 @@ if (existsSync(jwtSecretPath)) {
 }
 
 export function isHex(str: string) {
-  return hexRegex.test(str.toUpperCase().trim()) || str === "__password";
+  return hexRegex.test(str.toUpperCase().trim());
 }
 
 // Packr/Unpackr instances

@@ -309,6 +309,9 @@ api.post('/self-update', async (c) => {
         for (const e of newEntries) {
           if (skipMove.has(e)) continue;
           const dest = path.join(appDir, e);
+          // Phase 1 kept user data in place. An empty backups/ shipped in
+          // a release must not replace the user's existing backup directory.
+          if (keep.has(e) && existsSync(dest)) continue;
           await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
           await moveAcrossVolumes(path.join(sourceDir, e), dest);
           moved.push(e);

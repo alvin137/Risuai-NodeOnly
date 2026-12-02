@@ -524,6 +524,7 @@ const BACKUP_INTERVAL_MS = process.env.POCKETRISU_BACKUP_INTERVAL_MS
   ? Number(process.env.POCKETRISU_BACKUP_INTERVAL_MS)
   : 5 * 60 * 1000; // 5 minutes (override for tests to force snapshot creation)
 let lastBackupTime: number | null = null;
+let lastSnapshotStamp = 0;
 
 export function createBackupAndRotate({ force = false }: { force?: boolean } = {}) {
   const now = Date.now();
@@ -535,15 +536,27 @@ export function createBackupAndRotate({ force = false }: { force?: boolean } = {
     return;
   }
 
-  const snapshotId = (now / 100).toFixed();
-  const backupKey = `${DB_BACKUP_PREFIX}${snapshotId}.bin`;
+  // Forced snapshots can share a 100 ms tick, and the clock can move back
+  // across restarts. Always allocate above existing snapshot keys.
+  if (lastSnapshotStamp === 0) {
+    for (const key of kvList(DB_BACKUP_PREFIX).filter(isSnapshotKey)) {
+      const stamp = Number(snapshotPluginId(key));
+      if (Number.isFinite(stamp) && stamp > lastSnapshotStamp) lastSnapshotStamp = stamp;
+    }
+  }
+  let stamp = Math.max(Number((now / 100).toFixed()), lastSnapshotStamp + 1);
+  let backupKey = "";
   sqliteDb.transaction(() => {
+    while (kvSize(`${DB_BACKUP_PREFIX}${stamp}.bin`) !== null) stamp++;
+    backupKey = `${DB_BACKUP_PREFIX}${stamp}.bin`;
     kvCopyValue(DB_BLOB_KEY, backupKey);
-    pluginStorage.snapshotTo(snapshotId);
+    pluginStorage.snapshotTo(snapshotPluginId(backupKey));
   })();
+  lastSnapshotStamp = stamp;
   // A failed transaction must not suppress the next backup attempt.
   lastBackupTime = now;
   trimSnapshotsToLimits();
+  return backupKey;
 }
 
 export function decodeDataUri(dataUri: string) {
@@ -1945,6 +1958,13 @@ export function setRestoringSnapshotKey(key: string | null) {
   restoringSnapshotKey = key;
 }
 
+// Keep the pre-import library while the post-import plugin split takes its
+// own snapshot, even with a one-snapshot limit. Released on success or failure.
+let preImportSnapshotKey: string | null = null;
+export function setPreImportSnapshotKey(key: string | null) {
+  preImportSnapshotKey = key;
+}
+
 // Only the exact `database/dbbackup-<digits>.bin` shape names a snapshot; the
 // digits double as the plugin-storage snapshot id.
 const DB_BACKUP_KEY_RE = /^database\/dbbackup-(\d+)\.bin$/;
@@ -1993,7 +2013,7 @@ export function trimSnapshotsToLimits() {
     const isFirst = i === 0;
     const fitsByCount = i < maxCount;
     const fitsByBytes = runningBytes + e.size <= maxBytes;
-    if (e.key === restoringSnapshotKey) continue;
+    if (e.key === restoringSnapshotKey || e.key === preImportSnapshotKey) continue;
     if (isFirst || (fitsByCount && fitsByBytes)) {
       runningBytes += e.size;
     } else {

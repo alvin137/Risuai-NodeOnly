@@ -11,7 +11,9 @@
 // Rules:
 //  - register(id): called at page load. Records the session's boot time but
 //    does NOT steal an active lock — opening the app must never kick the
-//    device being used. Adopts the lock only when nobody holds it.
+//    device being used. Adopts the lock only when nobody holds it. The
+//    server calls it once accepted writes still under way have ended
+//    (isIdle), since the page reads its data right after.
 //  - checkWrite(id, userActive): called on every data write. The active
 //    session passes and refreshes its lastWriteAt. A non-active session takes
 //    over IFF BOTH hold:
@@ -28,36 +30,70 @@
 //    lock holder did not write.
 //    Stale → rejected (423 → the client reloads; after the reload its boot is
 //    recent, so its next user action takes over cleanly).
+//  - claim(id): the user confirmed on a locked-out page that they want to
+//    keep working there. Moves the lock at once, without the fresh-boot
+//    condition: the holder may be a page nobody is looking at that keeps
+//    saving on its own (a home PC tab the launcher opened), and each of its
+//    writes would turn the other device stale again before its first action
+//    — a 423 → reload loop the gesture takeover alone never escapes.
 //
 // Serial device switching (the single-user pattern) therefore never shows a
 // block: you stop writing on A, open B (booted after A's last write), and B's
 // first action takes the lock. A only ever sees a 423 if it writes again
 // afterwards — the one genuinely necessary kick.
 //
-// State is in-memory: a server restart clears it and the first write adopts.
+// Persist the holder via onActiveChange/initialActive so a stale page cannot
+// acquire a free lock after a server restart. Boot registrations stay local.
+export type SessionHolder = { id: string | null; lastWriteAt: number } | null;
 interface SessionLockOptions {
   now?: () => number;
+  initialActive?: unknown;
+  onActiveChange?: (holder: SessionHolder) => void;
 }
 
 function createSessionLock(opts: SessionLockOptions = {}) {
   const now = opts.now || Date.now;
+  const onActiveChange = opts.onActiveChange ?? (() => {});
   const MAX_TRACKED_BOOTS = 50;
 
-  let active: { id: string | null; lastWriteAt: number } | null = null; // { id, lastWriteAt } | null
+  type Holder = SessionHolder;
+  let active: Holder = storedHolder(opts.initialActive);
+  function setActive(next: Holder) {
+    active = next;
+    onActiveChange(active);
+  }
+  function touchActive() {
+    if (!active) return;
+    active.lastWriteAt = now();
+    onActiveChange(active);
+  }
   const boots = new Map<string, number>(); // sessionId -> boot timestamp (insertion-ordered)
+  let running = 0;
+  const idleWaiters = new Set<() => void>();
+  const claimedFrom = new Map<string, Holder>(); // claimed id -> the holder it replaced
 
-  function register(id: string) {
+  function register(id: string, missedWrites = false) {
     if (typeof id !== "string" || id === "") return;
     // Delete-then-set refreshes insertion order so pruning drops the
     // longest-unseen sessions (bounded memory; single-user scale anyway).
     boots.delete(id);
-    boots.set(id, now());
+    claimedFrom.delete(id); // a claim the page now boots with is done
+    // 0: booted before every write (see writeStarted).
+    boots.set(id, missedWrites ? 0 : now());
     if (boots.size > MAX_TRACKED_BOOTS) {
       const oldest = boots.keys().next().value;
       if (oldest !== undefined) boots.delete(oldest);
     }
+    if (missedWrites) {
+      // Its copy may lack those writes, so it must not write as the
+      // holder either: a reload of the holder's tab, or a tab
+      // duplicated from it, boots with the holder's id. Nobody holds
+      // the lock then, and it does not adopt a free one.
+      if (active && active.id === id) revokeAll();
+      return;
+    }
     if (!active) {
-      active = { id, lastWriteAt: now() };
+      setActive({ id, lastWriteAt: now() });
     }
     // A re-register of the CURRENT active id (same-tab reload / OS tab
     // restore, with the client persisting its id) keeps the lock as-is.
@@ -68,17 +104,19 @@ function createSessionLock(opts: SessionLockOptions = {}) {
       return { ok: true }; // client without session support
     }
     if (!active) {
-      active = { id, lastWriteAt: now() };
+      // A free lock is not for a page whose boot missed writes.
+      if (boots.get(id) === 0) return { ok: false };
+      setActive({ id, lastWriteAt: now() });
       return { ok: true };
     }
     if (active.id === id) {
-      active.lastWriteAt = now();
+      touchActive();
       return { ok: true };
     }
     const boot = boots.get(id);
     const fresh = boot !== undefined && boot > active.lastWriteAt;
     if (fresh && userActive) {
-      active = { id, lastWriteAt: now() };
+      setActive({ id, lastWriteAt: now() });
       return { ok: true, tookOver: true };
     }
     if (fresh) {
@@ -94,7 +132,81 @@ function createSessionLock(opts: SessionLockOptions = {}) {
   // holder included. A page loaded afterwards takes the lock with its first
   // user action.
   function revokeAll() {
-    active = { id: null, lastWriteAt: now() };
+    setActive({ id: null, lastWriteAt: now() });
+  }
+
+  // Every page loaded before now becomes stale, the previous holder
+  // included. The id is the one the claiming tab boots with AFTER its
+  // reload, not its current one: the page that asked still holds its old
+  // copy and must stay locked out until the reload loads the latest state.
+  // An id that already booted is refused for the same reason: whatever page
+  // booted with it loaded its copy before the claim.
+  function claim(id: string) {
+    if (typeof id !== "string" || id === "" || boots.has(id)) return false;
+    claimedFrom.set(id, active);
+    if (claimedFrom.size > MAX_TRACKED_BOOTS) {
+      const oldest = claimedFrom.keys().next().value;
+      if (oldest !== undefined) claimedFrom.delete(oldest);
+    }
+    setActive({ id, lastWriteAt: now() });
+    return true;
+  }
+
+  // The claim of id was refused after all (/api/session/claim answers 503
+  // when earlier writes do not land in time): the page keeps its old id, so
+  // nothing will ever boot with this one. Hand the lock back to the holder
+  // it replaced, unless the lock has moved on since; that holder lost
+  // nothing meanwhile, as no write was accepted under an id nobody booted.
+  function unclaim(id: string) {
+    if (!claimedFrom.has(id)) return;
+    const replaced = claimedFrom.get(id) ?? null;
+    claimedFrom.delete(id);
+    if (active && active.id === id) {
+      setActive(replaced);
+      return;
+    }
+    // A later claim replaced this one: it hands back further.
+    for (const [later, holder] of claimedFrom) {
+      if (holder && holder.id === id) claimedFrom.set(later, replaced);
+    }
+  }
+
+  // Writes checkWrite accepted whose requests are still under way. Each is
+  // stamped when accepted, but it lands later (the body still uploading,
+  // the storage queue): a page booting meanwhile would read the state
+  // without it and still count as booted after it. So a boot is registered
+  // only in a step where isIdle() holds; a page whose wait ran out
+  // registers with missedWrites and is stale from the start.
+  function writeStarted() {
+    running++;
+  }
+  function writeEnded() {
+    if (running > 0) running--;
+    if (running === 0) {
+      for (const wake of [...idleWaiters]) wake();
+    }
+  }
+  function isIdle() {
+    return running === 0;
+  }
+  // True once nothing is under way, false after timeoutMs. A write can
+  // start again before the caller resumes: check isIdle() then. A wait
+  // that gives up leaves no waiter behind, since overlapping writes may
+  // keep the count above zero for long.
+  function whenIdle(timeoutMs: number) {
+    if (running === 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const wake = () => {
+        idleWaiters.delete(wake);
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        idleWaiters.delete(wake);
+        resolve(false);
+      }, timeoutMs);
+      idleWaiters.add(wake);
+    });
   }
 
   function activeId() {
@@ -111,7 +223,7 @@ function createSessionLock(opts: SessionLockOptions = {}) {
   // cause an automatic reload loop. The write path still rejects stale data.
   function peek(id: string) {
     if (typeof id !== "string" || id === "") return "active";
-    if (!active) return "free";
+    if (!active) return boots.get(id) === 0 ? "stale" : "free";
     if (active.id === id) return "active";
     const boot = boots.get(id);
     if (boot === undefined) return "unknown";
@@ -119,7 +231,15 @@ function createSessionLock(opts: SessionLockOptions = {}) {
     return "stale";
   }
 
-  return { register, checkWrite, peek, revokeAll, activeId };
+  return { register, checkWrite, peek, revokeAll, claim, unclaim, writeStarted, writeEnded, isIdle, whenIdle, activeId };
+}
+
+function storedHolder(value: unknown): SessionHolder {
+  if (!value || typeof value !== "object") return null;
+  const { id, lastWriteAt } = value as Record<string, unknown>;
+  if (!(id === null || (typeof id === "string" && id !== ""))) return null;
+  if (typeof lastWriteAt !== "number" || !Number.isFinite(lastWriteAt)) return null;
+  return { id, lastWriteAt };
 }
 
 export { createSessionLock };

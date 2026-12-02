@@ -58,6 +58,7 @@ export type ArchiveMeta = {
   chatBytes: number;
   assetRefs: string[];
   inlayRefs?: Record<string, number>;
+  inlayRefsVersion?: number;
 };
 
 export function isArchivableChaId(chaId: unknown): chaId is string {
@@ -419,19 +420,29 @@ function jsonLength(value: unknown) {
 // `{{inlay::id}}` / `{{inlayed::id}}` / `{{inlayeddata::id}}` references in
 // chat messages. Mirrors INLAY_REF_REGEX in src/ts/process/files/inlays.ts.
 const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
+export const INLAY_REFS_VERSION = 2;
 
 export function addInlayRefCounts(refCounts: Record<string, number>, chats: unknown) {
   let messages = 0;
+  const scan = (text: unknown) => {
+    if (typeof text !== "string") return;
+    INLAY_REF_RE.lastIndex = 0;
+    let match;
+    while ((match = INLAY_REF_RE.exec(text)) !== null) {
+      const id = match[1]!;
+      refCounts[id] = (refCounts[id] ?? 0) + 1;
+    }
+  };
   for (const chat of Array.isArray(chats) ? chats : []) {
+    if (chat?.scriptstate && typeof chat.scriptstate === "object") {
+      for (const value of Object.values(chat.scriptstate)) scan(value);
+    }
     if (!Array.isArray(chat?.message)) continue;
     for (const msg of chat.message) {
       if (typeof msg?.data !== "string") continue;
       messages++;
-      INLAY_REF_RE.lastIndex = 0;
-      let m;
-      while ((m = INLAY_REF_RE.exec(msg.data)) !== null) {
-        refCounts[m[1]!] = (refCounts[m[1]!] ?? 0) + 1;
-      }
+      scan(msg.data);
+      if (Array.isArray(msg.swipes)) for (const swipe of msg.swipes) scan(swipe);
     }
   }
   return messages;
@@ -504,6 +515,7 @@ export async function writeArchiveRow(db: any, chaId: string, { acceptLostChats 
     assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
     // Inlay references of the archived chats, for /api/inlays/references.
     inlayRefs,
+    inlayRefsVersion: INLAY_REFS_VERSION,
   };
   kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), "utf-8"));
   console.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);

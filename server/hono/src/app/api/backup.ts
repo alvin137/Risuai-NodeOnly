@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import {
   createBackupAndRotate,
+  setPreImportSnapshotKey,
   COLD_STORAGE_FLAT_NAME_RE,
   decodeDatabaseWithPersistentChatIds,
   decodeDataUri,
@@ -51,8 +52,9 @@ import {
   isImportInProgress,
   setImportProgress,
 } from "./migrate";
-import { checkActiveSession } from "../session";
+import { checkActiveSession, countSessionWriteUntilBodyEnd } from "../session";
 import { pluginStorage } from "../../utils/plugin-storage-store.js";
+import { watchUploadStall } from "../../utils/upload-stall.js";
 import {
   ARCHIVE_META_PREFIX,
   ARCHIVE_PREFIX,
@@ -360,6 +362,17 @@ async function assertBackupDatabaseDecodable(raw: Uint8Array) {
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
 export async function importBackupFromSource(
   dataSource: any,
+  options: any = {},
+) {
+  try {
+    return await importBackupFromSourceUnguarded(dataSource, options);
+  } finally {
+    setPreImportSnapshotKey(null);
+  }
+}
+
+async function importBackupFromSourceUnguarded(
+  dataSource: any,
   { maxBytes = 0, totalBytes = 0, onProgress = null }: any = {},
 ) {
   const BATCH_SIZE = 5000;
@@ -448,7 +461,7 @@ export async function importBackupFromSource(
   // Always snapshot the live database right before it is replaced. The
   // default cooldown could skip this when an autosave snapshot landed
   // within the last few minutes, leaving no pre-import copy to restore.
-  createBackupAndRotate({ force: true });
+  setPreImportSnapshotKey(createBackupAndRotate({ force: true }) ?? null);
 
   sqliteDb.exec("PRAGMA synchronous = OFF");
 
@@ -777,6 +790,8 @@ export async function importBackupFromSource(
 
 // Save current data as a .bin backup file on the server
 backupApp.post("/server/save", async (c) => {
+  if (!checkActiveSession(c, { changesData: false }))
+    return c.json({ error: "Session deactivated" }, 423);
   try {
     await flushPendingDb();
     const exportDbValue = await buildFullExportDbValue();
@@ -988,7 +1003,7 @@ backupApp.get("/server/list", async (c) => {
 });
 
 backupApp.post("/server/restore", async (c) => {
-  if (!checkActiveSession(c))
+  if (!checkActiveSession(c, { replacesData: true }))
     return c.json({ error: "Session deactivated" }, 423);
 
   if (isImportInProgress()) {
@@ -1025,6 +1040,7 @@ backupApp.post("/server/restore", async (c) => {
 
     c.header("content-type", "application/x-ndjson");
 
+    countSessionWriteUntilBodyEnd(c);
     return stream(c, async (s) => {
       try {
         let lastProgressWrite = 0;
@@ -1400,7 +1416,7 @@ backupApp.post("/import/prepare", async (c) => {
 });
 
 backupApp.post("/import", async (c, next) => {
-  if (!checkActiveSession(c))
+  if (!checkActiveSession(c, { replacesData: true }))
     return c.json({ error: "Session deactivated" }, 423);
 
   if (isImportInProgress()) {
@@ -1416,8 +1432,9 @@ backupApp.post("/import", async (c, next) => {
     return c.json({ error: "Backup exceeds max allowed size" }, 413);
   }
   setImportProgress(true);
-  // The request body stream; HonoRequest itself is not async-iterable.
-  const uploadBody = c.req.raw.body ?? [];
+  // The request body stream (HonoRequest itself is not async-iterable),
+  // cut off when the client stops sending (upload-stall.ts).
+  const uploadBody = c.req.raw.body ? watchUploadStall(c.req.raw.body) : [];
 
   // NDJSON streaming keeps the response socket alive during long
   // post-upload work (WAL checkpoint, cold-storage migration). Without it
@@ -1450,6 +1467,7 @@ backupApp.post("/import", async (c, next) => {
 
   // TODO: AI Generated, need to review
 
+  countSessionWriteUntilBodyEnd(c);
   return streamText(
     c,
     async (stream) => {

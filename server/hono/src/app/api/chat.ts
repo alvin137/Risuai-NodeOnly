@@ -107,8 +107,14 @@ chatApp.post('/:chaId/:chatIndex', async (c) => {
             if (contentType.includes('application/octet-stream')) {
                 // Binary msgpack body (application/octet-stream)
                 try {
-                    const body = await c.req.arrayBuffer();
-                    chatData = await decodeRisuSave(Buffer.from(body));
+                    let body = new Uint8Array(await c.req.arrayBuffer());
+                    // The client gzips chat saves (nodeStorage gzipForUpload).
+                    // Express's raw parser inflated that on its own; Hono
+                    // hands over the encoded bytes.
+                    if (/\bgzip\b/i.test(c.req.header('content-encoding') ?? '')) {
+                        body = new Uint8Array(Bun.gunzipSync(body));
+                    }
+                    chatData = await decodeRisuSave(body);
                 } catch (e) {
                     return c.json({ error: 'Invalid binary chat data' }, 400);
                 }

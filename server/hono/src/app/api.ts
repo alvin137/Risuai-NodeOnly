@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { kvDel, kvList } from "../utils/db.js"
+import { kvDel, kvList, kvSet } from "../utils/db.js"
 import { savePath } from "../utils/util.js";
 import { ensureChatStore, fullChatStore, listInlayFiles, queueStorageOperation, readInlaySidecar, writeInlayFile } from "../utils/asset.util.js";
-import { addInlayRefCounts, archiveRowId, listArchiveMetas } from "../utils/archive.js";
+import { addInlayRefCounts, archiveRowId, archiveMetaKey, decodeArchivePayload, INLAY_REFS_VERSION, listArchiveMetas } from "../utils/archive.js";
 import "./asset.js";
 import { registerCrud } from "./api/crud.js";
 
@@ -122,11 +122,25 @@ api.get('/inlays/references', async (c) => {
       let archived = 0;
       for (const meta of listArchiveMetas()) {
         archived++;
-        const refs = meta.inlayRefs;
+        let refs = meta.inlayRefs;
         // Fail closed: an index row without inlay counts cannot vouch
         // for its chats, and skipping it would under-count.
         if (!refs || typeof refs !== 'object') {
           throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+        }
+        if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
+          try {
+            const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
+            if (decoded) {
+              refs = Object.create(null) as Record<string, number>;
+              addInlayRefCounts(refs, decoded.payload.character.chats);
+              kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({
+                ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION,
+              }), 'utf-8'));
+            }
+          } catch (err) {
+            console.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${(err as Error)?.message || err}`);
+          }
         }
         for (const [id, count] of Object.entries(refs)) {
           if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;

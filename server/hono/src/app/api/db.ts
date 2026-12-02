@@ -746,7 +746,7 @@ dbApp.post("/archive/purge-orphans", async (c) => {
 });
 
 dbApp.post("/optimize", async (c, next) => {
-  if (!checkActiveSession(c))
+  if (!checkActiveSession(c, { changesData: false }))
     return c.json({ error: "Session deactivated" }, 423);
   try {
     const saveDir = path.join(process.cwd(), "save");
@@ -1012,7 +1012,7 @@ dbApp.post("/snapshots/restore", async (c, next) => {
 });
 
 dbApp.post("/wal-checkpoint", async (c, next) => {
-  if (!checkActiveSession(c))
+  if (!checkActiveSession(c, { changesData: false }))
     return c.json({ error: "Session deactivated" }, 423);
   try {
     const saveDir = path.join(process.cwd(), "save");

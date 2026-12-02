@@ -17,6 +17,7 @@ import {
 import {
   checkActiveSession,
   parseSessionCookie,
+  sessionWriteMiddleware,
   sessionApp,
   sessions,
 } from "./session.js";
@@ -126,6 +127,9 @@ app.use("*", async (c, next) => {
   return c.json({ error: "Unauthorized" }, 401);
 });
 
+// Ends writes counted by checkActiveSession once their route has answered.
+app.use("*", sessionWriteMiddleware);
+
 api.route("/session", sessionApp);
 api.route("/asset", assetApp);
 api.route("/patch", patchApp);
@@ -192,7 +196,7 @@ setInterval(
 );
 
 // Graceful shutdown
-for (const sig of ["SIGTERM", "SIGINT"] as const) {
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
   process.on(sig, async () => {
     console.log(`[Server] Received ${sig}, flushing pending data...`);
     stopTunnel();
